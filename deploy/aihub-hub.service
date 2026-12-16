@@ -1,0 +1,14 @@
+# /etc/systemd/system/aihub-hub.service  (Linux server that hosts the hub)
+[Unit]
+Description=AIHub hub (web app, node relay, MCP)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/opt/aihub/.venv/bin/aihub hub
+Restart=always
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

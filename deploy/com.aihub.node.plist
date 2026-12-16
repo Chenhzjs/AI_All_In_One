@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- ~/Library/LaunchAgents/com.aihub.node.plist  (macOS)
+     Replace USER, then: launchctl load -w ~/Library/LaunchAgents/com.aihub.node.plist
+     Runs inside your login session, so GUI2TUI can use Accessibility and tmux sees your agents. -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.aihub.node</string>
+  <key>ProgramArguments</key>
+  <array><string>/Users/USER/.local/share/aihub/.venv/bin/aihub</string><string>node</string></array>
+  <key>EnvironmentVariables</key>
+  <dict><key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/Users/USER/.local/bin</string></dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardErrorPath</key><string>/tmp/aihub-node.log</string>
+</dict>
+</plist>

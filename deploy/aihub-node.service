@@ -1,0 +1,15 @@
+# ~/.config/systemd/user/aihub-node.service  (Linux machine with agents)
+#   systemctl --user enable --now aihub-node ; loginctl enable-linger $USER
+[Unit]
+Description=AIHub node daemon
+After=network-online.target
+
+[Service]
+ExecStart=%h/.local/share/aihub/.venv/bin/aihub node
+KillMode=process
+Restart=always
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target

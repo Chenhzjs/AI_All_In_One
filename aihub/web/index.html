@@ -1,0 +1,398 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#f5f6f8" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0e0f12" media="(prefers-color-scheme: dark)">
+<title>AIHub</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icon.svg">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="stylesheet" href="/style.css?v=hist-1">
+</head>
+<body>
+
+<div id="login" class="login hidden">
+  <form id="login-form" class="login-card">
+    <div class="logo-lg"><svg viewBox="0 0 64 64"><use href="#logo"/></svg></div>
+    <h1>AIHub</h1>
+    <p class="muted">Your agents, tasks and workspace — on every machine, from any device.</p>
+    <input id="token" type="password" placeholder="Access token" autocomplete="current-password" required>
+    <button type="submit" class="btn primary block">Sign in</button>
+    <p id="login-err" class="err"></p>
+  </form>
+</div>
+
+<div id="app" class="app hidden">
+  <!-- left navigation -->
+  <nav id="nav" class="nav">
+    <a href="#" class="brand"><span class="logo"><svg viewBox="0 0 64 64"><use href="#logo"/></svg></span><b>AIHub</b></a>
+    <div class="nav-items">
+      <a href="#" data-r="">          <i data-i="home"></i>Dashboard</a>
+      <a href="#projects" data-r="projects"><i data-i="folder"></i>Projects</a>
+      <a href="#tasks" data-r="tasks">    <i data-i="tasks"></i>Tasks<span class="n" id="n-tasks"></span></a>
+      <a href="#agents" data-r="agents">  <i data-i="layers"></i>Agents<span class="n" id="n-agents"></span></a>
+      <a href="#history" data-r="history"><i data-i="clock"></i>History</a>
+      <a href="#memory" data-r="memory">  <i data-i="brain"></i>Memory</a>
+      <a href="#handoffs" data-r="handoffs"><i data-i="handoff"></i>Handoffs</a>
+      <a href="#artifacts" data-r="artifacts"><i data-i="cube"></i>Artifacts</a>
+      <a href="#files" data-r="files">    <i data-i="drive"></i>Workspace</a>
+      <a href="#network" data-r="network"><i data-i="link"></i>Network</a>
+    </div>
+    <div class="nav-sec">Projects<a href="#projects" class="nav-sec-a" title="All projects"></a></div>
+    <div id="nav-projects" class="nav-running"></div>
+    <div class="nav-sec">Open sessions</div>
+    <div id="nav-running" class="nav-running"></div>
+    <div class="grow"></div>
+    <a href="#settings" data-r="settings" class="nav-set"><i data-i="settings"></i>Settings</a>
+  </nav>
+  <div id="scrim" class="scrim"></div>
+
+  <div class="main">
+    <header class="topbar">
+      <button id="menu" class="icon-btn m-only" aria-label="Menu"><i data-i="menu"></i></button>
+      <div class="proj" id="proj">
+        <button id="proj-btn" class="proj-btn"><i data-i="folder"></i><span class="pl"><small>Project</small><b id="proj-name">All projects</b></span><i data-i="down" class="caret"></i></button>
+        <div id="proj-menu" class="menu hidden"></div>
+      </div>
+      <div class="gsearch" id="gsearch">
+        <i data-i="search"></i><input id="q" placeholder="Search projects, tasks, agents, memory…" autocomplete="off"><kbd id="kbd">⌘ K</kbd>
+        <div id="q-res" class="menu wide hidden"></div>
+      </div>
+      <span class="grow"></span>
+      <div class="bellw">
+        <button id="bell" class="icon-btn" title="Agents waiting for you"><i data-i="bell"></i><span id="bell-n" class="badge hidden"></span></button>
+        <div id="bell-menu" class="menu right hidden"></div>
+      </div>
+      <button id="btn-task" class="btn primary sm"><i data-i="plus"></i><span class="lbl">New task</span></button>
+    </header>
+
+    <nav id="dashboard-tabs" class="ptabs hidden" aria-label="Dashboard views">
+      <a href="#">Overview</a>
+      <a href="#files">Workspace</a>
+      <a href="#agents">Agents</a>
+      <a href="#handoffs">Activity</a>
+    </nav>
+
+    <div class="content">
+      <div id="view" class="view"></div>
+
+      <!-- agent session (static: keeps composer state) -->
+      <section id="session" class="session hidden">
+        <header class="sbar">
+          <button id="back" class="icon-btn" aria-label="Back"><i data-i="back"></i></button>
+          <span id="s-avatar" class="avatar"></span>
+          <div class="s-title">
+            <div class="s-line"><strong id="s-title"></strong><span id="s-state" class="pill"></span></div>
+            <div class="s-meta" id="s-meta"></div>
+          </div>
+          <div class="seg" id="tabs" aria-label="Session views">
+            <button type="button" data-tab="chat" class="on" aria-pressed="true"><i data-i="chat"></i><span>Chat</span></button>
+            <button type="button" data-tab="chatgpt" class="hidden" aria-controls="chatgpt-view" aria-pressed="false"><i data-i="layers"></i><span>ChatGPT</span></button>
+            <button type="button" data-tab="screen" aria-pressed="false"><i data-i="terminal"></i><span>Terminal</span></button>
+            <button type="button" data-tab="tui" class="hidden" aria-controls="desktop-tui" aria-pressed="false"><i data-i="app"></i><span>Desktop TUI</span></button>
+          </div>
+          <details id="s-task-agents" class="more-menu hidden">
+            <summary class="btn ghost sm" title="Agents in this task chat"><i data-i="layers"></i><span class="lbl">Agents</span><i data-i="down"></i></summary>
+            <div class="more-items" role="menu" aria-label="Task chat agents">
+              <button type="button" id="s-task-add-agent"><i data-i="plus"></i>Add agent</button>
+              <button type="button" id="s-task-rename"><i data-i="edit"></i>Rename this agent</button>
+              <button type="button" id="s-task-search" class="hidden"><i data-i="search"></i>Search replies</button>
+            </div>
+          </details>
+          <button id="btn-handoff" class="btn ghost sm" title="Continue this work in another agent"><i data-i="handoff"></i><span class="lbl">Handoff</span></button>
+          <button id="btn-kill" class="icon-btn danger" title="Close this tmux pane"><i data-i="x"></i></button>
+        </header>
+        <div class="stage">
+          <div id="chat" class="chat"></div>
+          <section id="chatgpt-view" class="chatgpt-view hidden" aria-label="ChatGPT desktop conversation"
+            aria-describedby="chatgpt-key-guide">
+            <div class="chatgpt-layout">
+              <aside id="chatgpt-sidebar" class="chatgpt-sidebar hidden" aria-label="Desktop chat list"
+                data-chatgpt-pane tabindex="0">
+                <h2 class="chatgpt-pane-heading">Chats</h2>
+                <details id="chatgpt-sidebar-disclosure" open>
+                  <summary>Chats</summary>
+                  <div id="chatgpt-sidebar-groups"></div>
+                </details>
+              </aside>
+              <section id="chatgpt-conversation" class="chatgpt-conversation" aria-labelledby="chatgpt-conversation-heading"
+                data-chatgpt-pane tabindex="0">
+                <h2 id="chatgpt-conversation-heading" class="chatgpt-pane-heading">Conversation</h2>
+                <p id="chatgpt-status" class="chatgpt-status small muted" role="status"></p>
+                <div id="chatgpt-messages" role="list" aria-label="Messages"></div>
+              </section>
+            </div>
+            <p id="chatgpt-key-guide" class="chatgpt-key-guide">Read-only preview · <kbd>F6</kbd> Switch pane <kbd>PgUp</kbd> <kbd>PgDn</kbd> Scroll</p>
+          </section>
+          <div id="screen-wrap" class="screen-wrap hidden"><pre id="screen" class="screen"></pre></div>
+          <section id="desktop-tui" class="desktop-tui hidden" aria-label="Desktop TUI">
+            <div class="desktop-tui-header">
+              <div class="desktop-tui-tools">
+                <p id="desktop-tui-status" class="muted small" role="status"></p>
+                <div class="desktop-tui-refresh-info muted small">
+                  <span id="desktop-tui-read-state"></span>
+                  <span id="desktop-tui-updated"></span>
+                </div>
+                <button type="button" id="desktop-tui-resume-input" class="btn ghost sm hidden">Resume input</button>
+                <button type="button" id="desktop-tui-reopen" class="btn ghost sm hidden">Reopen terminal</button>
+              </div>
+              <div id="desktop-tui-navigation" class="desktop-tui-navigation hidden" role="group" aria-label="Terminal navigation" tabindex="-1">
+                <button type="button" data-terminal-key="Tab" aria-label="Next control" disabled>Tab</button>
+                <button type="button" data-terminal-key="Shift+Tab" aria-label="Previous control" disabled>⇧Tab</button>
+                <button type="button" data-terminal-key="PageUp" aria-label="Scroll up" disabled>PgUp</button>
+                <button type="button" data-terminal-key="PageDown" aria-label="Scroll down" disabled>PgDn</button>
+                <button type="button" data-terminal-key="End" aria-label="Jump to bottom of current region" disabled>End</button>
+                <button type="button" data-terminal-key="F3" aria-label="Open actions" disabled>F3</button>
+                <button type="button" data-terminal-key="Enter" aria-label="Activate selection" disabled>⏎ Enter</button>
+                <button type="button" data-terminal-key="Escape" aria-label="Close panel" disabled>Esc</button>
+                <button type="button" data-terminal-key="F6" aria-label="Next region" disabled>F6</button>
+                <button type="button" data-terminal-key="Shift+F6" aria-label="Previous region" disabled>⇧F6</button>
+              </div>
+            </div>
+            <div id="desktop-terminal" class="desktop-terminal hidden" role="region" aria-label="Live GUI2TUI terminal" aria-describedby="desktop-terminal-help"></div>
+            <p id="desktop-terminal-help" hidden>Click the terminal to use its keyboard controls. Press Ctrl+Shift+F2 to return to the web controls.</p>
+          </section>
+        </div>
+        <div class="dock">
+          <div id="desktop-tui-review" class="desktop-tui-review hidden">
+            <div id="desktop-tui-review-label" class="desktop-tui-tools">
+              <strong id="desktop-tui-draft-label">Desktop draft</strong>
+              <div class="desktop-tui-review-actions">
+                <button type="button" id="desktop-tui-apply" class="btn ghost sm hidden" disabled>Apply draft</button>
+                <button type="button" id="desktop-tui-submit" class="btn primary sm" disabled>Send reviewed draft</button>
+              </div>
+            </div>
+            <textarea id="desktop-tui-editor" class="hidden" rows="2" aria-labelledby="desktop-tui-draft-label"
+              placeholder="Write a desktop draft…"></textarea>
+            <div id="desktop-tui-conflict" class="desktop-tui-conflict hidden">
+              <p id="desktop-tui-conflict-message" class="small" role="status"></p>
+              <div class="desktop-tui-review-actions">
+                <button type="button" id="desktop-tui-rebase" class="btn ghost xs">Keep my edit</button>
+                <button type="button" id="desktop-tui-discard" class="btn ghost xs">Use desktop draft</button>
+              </div>
+            </div>
+            <pre id="desktop-tui-draft" class="hidden" tabindex="0" aria-label="Current draft on the desktop"></pre>
+          </div>
+          <div id="keys" class="keys hidden" role="group" aria-label="Terminal keys">
+            <button data-k="Enter">⏎ Enter</button><button data-k="Escape">Esc</button>
+            <button data-k="Up" aria-label="Up arrow">↑</button><button data-k="Down" aria-label="Down arrow">↓</button>
+            <button data-k="Left" aria-label="Left arrow">←</button><button data-k="Right" aria-label="Right arrow">→</button>
+            <button data-k="Tab">Tab</button><button data-k="BTab">⇧Tab</button>
+            <button data-k="1">1</button><button data-k="2">2</button><button data-k="3">3</button>
+            <button data-k="y">y</button><button data-k="n">n</button><button data-k="C-c">Ctrl-C</button>
+          </div>
+          <form id="composer" class="composer">
+            <div id="chips" class="chips"></div>
+            <div id="s-task-ref-chips" class="task-group-refs hidden" aria-label="Selected reply references"></div>
+            <textarea id="input" rows="1" aria-label="Message" placeholder="Message the agent…"></textarea>
+            <div class="c-row">
+              <button type="button" id="composer-attach" class="icon-btn" title="Attach files or images" aria-label="Attach files or images"><i data-i="clip"></i></button>
+              <input id="file" type="file" multiple hidden>
+              <button type="button" id="btn-keys" class="icon-btn" title="Terminal keys" aria-label="Terminal keys"
+                aria-controls="keys" aria-expanded="false"><i data-i="keyboard"></i></button>
+              <label class="task-context-option hidden" title="Append the task ID and how to search this task's other chats (MCP search_task_replies)">
+                <input type="checkbox" id="s-task-context" disabled><i data-i="search"></i><span>Search hint</span>
+              </label>
+              <button type="button" id="desktop-tui-refresh" class="btn ghost sm hidden">Review draft</button>
+              <button type="button" id="chat-translation-original" class="btn ghost xs hidden" aria-controls="chat">Show original</button>
+              <span id="chat-translation-status" class="muted small" role="status"></span>
+              <span class="hint" id="c-hint"></span>
+              <a class="btn ghost xs hidden" id="s-task-recover">Review in Task Detail</a>
+              <span class="grow"></span>
+              <div id="s-task-recipient" class="s-task-recipient hidden">
+                <label for="s-task-agent">To</label><span id="s-task-recipient-avatar" aria-hidden="true"></span>
+                <select id="s-task-agent" aria-label="Send to agent" disabled></select>
+              </div>
+              <button id="send" type="submit" class="send" title="Send"><i data-i="send"></i></button>
+            </div>
+          </form>
+        </div>
+      </section>
+
+      <!-- right detail panel (tasks, previews) -->
+      <aside id="panel" class="panel hidden"></aside>
+    </div>
+  </div>
+</div>
+
+<!-- dialogs -->
+<dialog id="dlg-task-agent-name" class="dlg" aria-labelledby="task-agent-name-title">
+  <form method="dialog">
+    <h3 id="task-agent-name-title">Edit agent name</h3>
+    <label class="field"><span>Display name</span><input id="task-agent-name" maxlength="48" autocomplete="off"></label>
+    <p id="task-agent-name-status" class="muted small" role="status"></p>
+    <div class="dlg-actions">
+      <button type="submit" class="btn ghost" value="cancel">Cancel</button>
+      <button type="submit" id="task-agent-save-name" class="btn primary" value="save">Save</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="dlg-composer-attach" class="dlg" aria-labelledby="attach-title">
+  <form method="dialog">
+    <h3 id="attach-title">Attach a file</h3>
+    <div id="attach-sources" class="choices col">
+      <button type="button" id="attach-local" class="choice"><i data-i="file"></i><span class="txt">Upload from this device</span></button>
+      <button type="button" id="attach-workspace" class="choice"><i data-i="folder"></i><span class="txt">Choose from workspace</span></button>
+    </div>
+    <div id="attach-workspace-browser" class="attach-workspace-browser hidden">
+      <p class="muted small">This list shows files on the workspace server. If a Mountain Duck file is missing here, let it finish syncing or upload it from this device.</p>
+      <div class="attach-workspace-path"><button type="button" class="btn ghost sm" data-attach-up hidden><i data-i="back"></i>Up a folder</button>
+        <span id="attach-path" class="mono small"></span></div>
+      <div id="attach-list" class="choices col attach-list"></div>
+      <div id="attach-status" class="muted small" role="status"></div>
+    </div>
+    <menu><button class="btn ghost" value="cancel">Cancel</button></menu>
+  </form>
+</dialog>
+
+<dialog id="dlg-new" class="dlg">
+  <form method="dialog">
+    <h3 id="new-title">Start an agent</h3>
+    <div class="field"><span>Machine</span><div class="choices" id="new-node"></div></div>
+    <div class="field"><span>Agent</span><div class="choices" id="new-preset"></div></div>
+    <label class="field"><span>Directory</span><input id="new-cwd" placeholder="~/project"><small class="muted" id="new-hint"></small></label>
+    <label class="field"><span>First message <em class="muted">(optional)</em></span><textarea id="new-prompt" rows="3" placeholder="What should it work on?"></textarea></label>
+    <menu><button value="cancel" formnovalidate class="btn ghost">Cancel</button><button value="ok" class="btn primary">Start</button></menu>
+  </form>
+</dialog>
+
+<dialog id="dlg-handoff" class="dlg">
+  <form method="dialog">
+    <h3>Hand off</h3>
+    <p class="muted small">The conversation is saved to <code>handoffs/</code> in the shared workspace, and the next agent is asked to continue from it.</p>
+    <div class="field"><span>Machine</span><div class="choices" id="ho-node"></div></div>
+    <div class="field"><span>Continue in</span><div class="choices col" id="ho-target"></div></div>
+    <label class="field"><span>Link to task <em class="muted">(optional)</em></span><select id="ho-task"></select></label>
+    <label class="field"><span>Note</span><textarea id="ho-note" rows="3" placeholder="What should the next agent do?"></textarea></label>
+    <menu><button value="cancel" formnovalidate class="btn ghost">Cancel</button><button value="ok" class="btn primary">Hand off</button></menu>
+  </form>
+</dialog>
+
+<dialog id="dlg-task" class="dlg">
+  <form method="dialog">
+    <h3>New task</h3>
+    <label class="field"><span>Title</span><input id="nt-title" placeholder="What needs to be done?" required></label>
+    <label class="field"><span>Description <em class="muted">(optional)</em></span><textarea id="nt-desc" rows="3"></textarea></label>
+    <div class="row3">
+      <label class="field"><span>Project</span><select id="nt-project"></select></label>
+      <label class="field"><span>Priority</span><select id="nt-priority"><option value="low">Low</option><option value="medium" selected>Medium</option><option value="high">High</option></select></label>
+      <label class="field"><span>Due</span><input id="nt-due" type="date"></label>
+    </div>
+    <label class="field"><span>Tags <em class="muted">(comma separated)</em></span><input id="nt-tags" placeholder="Storage, Integration"></label>
+    <label class="field"><span>Done when <em class="muted">(one outcome per line)</em></span><textarea id="nt-accept" rows="3" placeholder="The Windows node appears online in AIHub."></textarea></label>
+    <label class="field"><span>Checklist <em class="muted">(steps, one per line)</em></span><textarea id="nt-check" rows="2"></textarea></label>
+    <input type="hidden" id="nt-status" value="todo">
+    <menu><button value="cancel" formnovalidate class="btn ghost">Cancel</button><button value="ok" class="btn primary">Create task</button></menu>
+  </form>
+</dialog>
+
+<dialog id="dlg-assign" class="dlg wide">
+  <form method="dialog">
+    <div class="assign-heading">
+      <h3>Run on an agent</h3>
+      <button type="button" id="as-expand" class="btn ghost sm" aria-label="Expand message editor" aria-pressed="false">Expand</button>
+    </div>
+    <fieldset id="as-destination">
+      <div class="field"><span>Machine</span><div class="choices" id="as-node"></div></div>
+      <div class="field"><span>Session</span><div class="choices col" id="as-target"></div></div>
+    </fieldset>
+    <div class="field">
+      <div class="as-message-heading">
+        <label for="as-message">Message to send</label>
+        <button type="button" id="as-reset" class="btn ghost sm hidden">Reset message</button>
+      </div>
+      <pre id="as-header" class="as-header mono hidden" aria-label="AIHub call header"></pre>
+      <textarea id="as-message" rows="12" class="mono" aria-describedby="as-status" required disabled></textarea>
+      <div id="as-status" class="muted small" role="status"></div>
+    </div>
+    <menu><button value="cancel" id="as-cancel" formnovalidate class="btn ghost">Cancel</button><button value="ok" id="as-run" class="btn primary" disabled>Run</button></menu>
+  </form>
+</dialog>
+
+<dialog id="dlg-task-session" class="dlg wide" aria-labelledby="ts-title" aria-describedby="ts-help">
+  <form method="dialog">
+    <h3 id="ts-title">Choose task chat</h3>
+    <p id="ts-help" class="muted small">Use an existing Claude Code or Codex chat for this task.</p>
+    <fieldset id="ts-destination" aria-label="Available chats">
+      <label class="hsearch"><i data-i="search"></i><input id="ts-filter" aria-label="Filter chats" placeholder="Filter by title, project, or machine…"></label>
+      <div class="choices col" id="ts-target"></div>
+    </fieldset>
+    <div id="ts-status" class="muted small" role="status"></div>
+    <menu><button value="cancel" id="ts-cancel" class="btn ghost">Cancel</button><button value="ok" id="ts-save" class="btn primary" disabled>Use chat</button></menu>
+  </form>
+</dialog>
+
+<dialog id="dlg-request-changes" class="dlg">
+  <form method="dialog">
+    <h3>Request changes</h3>
+    <label class="field">
+      <span>What should be different?</span>
+      <textarea id="review-reason" rows="5" required></textarea>
+    </label>
+    <p class="muted small">Your feedback is included in the next task brief.</p>
+    <menu><button value="cancel" formnovalidate class="btn ghost">Cancel</button><button value="ok" id="review-submit" class="btn primary">Return to In Progress</button></menu>
+  </form>
+</dialog>
+
+<dialog id="dlg-task-group-agent" class="dlg wide" aria-labelledby="tqa-title">
+  <form method="dialog">
+    <h3 id="tqa-title">Add an agent chat</h3>
+    <label class="hsearch"><i data-i="search"></i><input id="tqa-filter" aria-label="Filter online agent chats" placeholder="Filter by chat, agent, or machine…"></label>
+    <div class="choices col task-group-choices" id="tqa-options"></div>
+    <div id="tqa-status" class="muted small" role="status"></div>
+    <menu><button class="btn ghost" id="tqa-cancel" value="cancel">Cancel</button><button class="btn primary" id="tqa-save" value="ok" disabled>Add chat</button></menu>
+  </form>
+</dialog>
+
+<dialog id="dlg-task-group-refs" class="dlg wide" aria-labelledby="tqr-title">
+  <form method="dialog">
+    <h3 id="tqr-title">Search task replies</h3>
+    <label class="hsearch"><i data-i="search"></i><input type="search" id="tqr-filter" maxlength="120" aria-label="Search task replies" placeholder="Search linked chats…"></label>
+    <div id="tqr-results" class="task-group-choices"></div>
+    <div id="tqr-status" class="muted small" role="status"></div>
+    <menu><button class="btn primary" value="done">Done</button></menu>
+  </form>
+</dialog>
+
+<dialog id="dlg-project" class="dlg">
+  <form method="dialog">
+    <h3>New project</h3>
+    <label class="field"><span>Name</span><input id="np-name" required placeholder="AIHub Platform v1.0"></label>
+    <label class="field"><span>Description</span><textarea id="np-desc" rows="3" placeholder="Goal, context and conventions agents should follow"></textarea></label>
+    <p class="muted small">Creates <code>projects/&lt;name&gt;/</code> with an <code>AGENTS.md</code> that every agent reads.</p>
+    <menu class="project-create-actions"><button value="cancel" formnovalidate class="btn ghost">Cancel</button><button value="ok" class="btn primary">Create</button><button value="setup" id="np-session" class="btn soft">Create &amp; set up session</button></menu>
+  </form>
+</dialog>
+
+<dialog id="dlg-edit" class="dlg wide">
+  <form method="dialog">
+    <h3 id="ed-title">Edit</h3>
+    <input id="ed-name" class="hidden" placeholder="note-name.md">
+    <textarea id="ed-text" rows="18" class="mono"></textarea>
+    <menu><button value="cancel" formnovalidate class="btn ghost">Cancel</button><button value="ok" class="btn primary">Save</button></menu>
+  </form>
+</dialog>
+
+<div id="toasts" class="toasts"></div>
+
+<svg width="0" height="0" style="position:absolute">
+  <symbol id="logo" viewBox="0 0 64 64">
+    <defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#4f7cff"/><stop offset="1" stop-color="#2156e8"/></linearGradient></defs>
+    <rect width="64" height="64" rx="16" fill="url(#lg)"/>
+    <path d="M32 14 50 48H14z" fill="none" stroke="#fff" stroke-width="5" stroke-linejoin="round"/>
+    <circle cx="32" cy="37" r="5" fill="#fff"/>
+  </symbol>
+</svg>
+<script src="/task-timeline.js?v=task-chat-reconnect"></script>
+<script src="/app.js?v=hist-1"></script>
+<script src="/task.js?v=task-page-1"></script>
+<script src="/connect.js?v=hide-1"></script>
+<script src="/spaces.js?v=sync-1"></script>
+<script src="/network.js?v=net-3"></script>
+<script src="/overview.js?v=ov-2"></script>
+</body>
+</html>
