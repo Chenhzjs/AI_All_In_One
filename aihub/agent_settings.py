@@ -1,10 +1,10 @@
 """Model and reasoning-effort settings of terminal agents, read from the installed CLIs and their logs.
 
 * choices(): what the web app offers when starting a member. Claude Code lists its model aliases and effort levels
-  in `--help`; models actually used recently come from the agents' own logs. [options.<preset>] in node.toml
+  in `--help`. Codex exposes its picker via `model/list`. Antigravity lists model IDs with `agy models`. [options.<preset>] in node.toml
   replaces the discovered lists.
 * current(): what a running session uses now, from the last log record that names it (Claude Code writes
-  `model`/`effort` on its entries, Codex a `turn_context` record), so a switch made inside the agent shows up too.
+  `model`/`effort` on its entries, Codex a `turn_context` and Antigravity a `PLANNER_RESPONSE` record).
 """
 from __future__ import annotations
 
@@ -13,23 +13,28 @@ import re
 import shlex
 import shutil
 import subprocess
+import tempfile
+import tomllib
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 import os
 
-from . import transcripts
+from . import codex_models, transcripts
 
 FALLBACK = {
     "claude": {"models": ["opus", "sonnet", "haiku"], "efforts": ["low", "medium", "high", "xhigh", "max"]},
     "codex": {"models": [], "efforts": ["low", "medium", "high"]},
+    "agy": {"models": [], "efforts": []},  # No catalog yet. Let the CLI choose its default.
     "gemini": {"models": ["gemini-2.5-pro", "gemini-2.5-flash"], "efforts": []},
 }
 _TAIL = 256 * 1024
+AGY_MODEL = re.compile(r"gemini-[a-z0-9][a-z0-9._-]{0,72}")
 # Agent CLIs a node may add as presets by itself (auto_presets): name -> how to install it, shown when missing.
 KNOWN_AGENTS = {
     "claude": "npm install -g @anthropic-ai/claude-code",
     "codex": "npm install -g @openai/codex",
+    "agy": "curl -fsSL https://antigravity.google/cli/install.sh | bash",
     "gemini": "npm install -g @google/gemini-cli",
     "opencode": "npm install -g opencode-ai",
     "aider": "python3 -m pip install aider-install && aider-install",
@@ -45,6 +50,35 @@ def _help_text(command: str) -> str:
         return subprocess.run(argv, capture_output=True, text=True, timeout=10).stdout
     except (OSError, ValueError, subprocess.SubprocessError):
         return ""
+
+
+@lru_cache(maxsize=8)
+def _agy_models(binary: str) -> dict[str, str]:
+    """'agy models' prints one ID and a display name per line. Rescan refreshes the cache."""
+    try:
+        result = subprocess.run([binary, "models"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, text=True, timeout=12, check=True)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+    labels = {}
+    for line in result.stdout.splitlines():
+        parts = line.split(None, 1)
+        if not parts or not AGY_MODEL.fullmatch(parts[0]):
+            continue
+        label = parts[1].strip() if len(parts) == 2 else ""
+        labels.setdefault(parts[0], label if label and label.isprintable() and len(label) <= 100 else parts[0])
+    return labels
+
+
+def agy_choices(command: str, configured: dict) -> dict | None:
+    # The native ID already contains the effort. Never manufacture unsupported combinations.
+    models = [m for m in configured.get("models") or [] if isinstance(m, str) and AGY_MODEL.fullmatch(m)]
+    if models:
+        return {"agent": "agy", "models": models, "efforts": []}
+    labels = _agy_models(shlex.split(command)[0])
+    if labels:
+        return {"agent": "agy", "models": list(labels), "model_labels": labels, "efforts": []}
+    return None
 
 
 def _from_help(agent: str, command: str) -> dict:
@@ -86,11 +120,15 @@ def _settings_of(record: dict, agent: str) -> dict:
         payload = record["payload"]
         effort = payload.get("effort") or payload.get("reasoning_effort")
         return {k: v for k, v in (("model", payload.get("model")), ("effort", effort)) if isinstance(v, str) and v}
+    if agent == "agy" and record.get("type") == "PLANNER_RESPONSE" and record.get("source") == "MODEL":
+        model = record.get("model")
+        if isinstance(model, str) and AGY_MODEL.fullmatch(model):
+            return {"model": model}
     return {}
 
 
 def _record_time(record: dict) -> float:
-    stamp = record.get("timestamp")
+    stamp = record.get("timestamp") or record.get("created_at")
     try:
         return datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp() if isinstance(stamp, str) else 0.0
     except ValueError:
@@ -105,7 +143,7 @@ def _current(path: str, agent: str, _signature: tuple) -> dict:
             found["settings_seen_at"] = _record_time(record)  # when the agent last reported its settings
         for key, value in settings.items():
             found.setdefault(key, value)
-        if "model" in found and "effort" in found:
+        if "model" in found and (agent == "agy" or "effort" in found):
             break
     return found
 
@@ -115,7 +153,7 @@ _current_cached = lru_cache(maxsize=256)(_current)
 
 def current(path: str | None, agent: str | None) -> dict:
     """{model, effort, settings_seen_at} from the session's newest log records (any may be missing)."""
-    if not path or agent not in ("claude", "codex"):
+    if not path or agent not in ("claude", "codex", "agy"):
         return {}
     try:
         stat = Path(path).stat()
@@ -139,15 +177,27 @@ def _recent_models(agent: str, limit: int = 30) -> list[str]:
     return seen
 
 
-def choices(agent: str, command: str, configured: dict | None = None) -> dict:
-    """{agent, models, efforts} to offer for a preset; models ordered aliases first, then recently used."""
+def choices(agent: str, command: str, configured: dict | None = None, previous: dict | None = None) -> dict:
+    """Picker choices for a preset. A failed periodic probe keeps the last usable choices."""
     configured = configured or {}
-    discovered = _from_help(agent, command)
+    if agent == "codex":
+        binary = shlex.split(command, posix=os.name != "nt")[0].strip('"')
+        found = codex_models.choices(binary, configured)
+        if found:
+            return found
+        if previous and previous.get("model_labels"):
+            return previous
+    if agent == "agy":
+        return agy_choices(command, configured) or previous or {"agent": "agy", **FALLBACK["agy"]}
+    if agent == "claude" and previous and previous.get("efforts_by_model"):
+        return previous  # the Mac adapter refreshes the full native list separately
+    discovered = _from_help(agent, command) if agent == "claude" else {}
     fallback = FALLBACK.get(agent, {"models": [], "efforts": []})
     models = list(configured.get("models") or [])
     if not models:
         models = discovered.get("models") or list(fallback["models"])
-        models += [m for m in _recent_models(agent) if m not in models] if agent in ("claude", "codex") else []
+        if agent in ("claude", "codex"):
+            models += [m for m in _recent_models(agent) if m not in models and m != "codex-auto-review"]
     efforts = list(configured.get("efforts") or discovered.get("efforts") or fallback["efforts"])
     return {"agent": agent, "models": models, "efforts": efforts}
 
@@ -271,19 +321,46 @@ def _codex_config() -> Path:
     return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "config.toml"
 
 
+def _agy_config() -> Path:
+    return Path.home() / ".gemini" / "config" / "mcp_config.json"
+
+
+def _save_mcp(path: Path, text: str) -> None:
+    """Never expose the bearer header through an intermediate world-readable file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        raise ValueError("MCP settings are a symlink. Update the original file directly.")
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8", delete=False) as f:
+        f.write(text)
+    os.replace(f.name, path)
+
+
+def mac_mcp_server(agent: str) -> dict:
+    """Read only an enabled AIHub entry. Keep its credential inside the node."""
+    try:
+        if agent == "codex":
+            config = tomllib.loads(_codex_config().read_text(encoding="utf-8"))
+            server = config.get("mcp_servers", {}).get(MCP_NAME, {})
+            if isinstance(server, dict) and server.get("enabled", True):
+                return server
+        elif agent == "agy":
+            server = _json_file(_agy_config()).get("mcpServers", {}).get(MCP_NAME, {})
+            if isinstance(server, dict) and not server.get("disabled"):
+                return server
+    except (OSError, ValueError, AttributeError):
+        pass
+    return {}
+
+
 def mcp_url_of(agent: str) -> str:
     """The URL of the agent's 'aihub' MCP server, or ""."""
     home = Path.home()
     if agent == "claude":
         server = (_json_file(home / ".claude.json").get("mcpServers") or {}).get(MCP_NAME) or {}
         return server.get("url", "")
-    if agent == "codex":
-        import tomllib
-        try:
-            config = tomllib.loads(_codex_config().read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return ""
-        return ((config.get("mcp_servers") or {}).get(MCP_NAME) or {}).get("url", "")
+    if agent in ("codex", "agy"):
+        server = mac_mcp_server(agent)
+        return server.get("serverUrl") or server.get("url", "")
     if agent == "gemini":
         server = (_json_file(home / ".gemini" / "settings.json").get("mcpServers") or {}).get(MCP_NAME) or {}
         return server.get("httpUrl", "")
@@ -298,6 +375,14 @@ def signed_in(agent: str) -> bool | None:
                 or bool(os.environ.get("ANTHROPIC_API_KEY")))
     if agent == "codex":
         return (_codex_config().parent / "auth.json").exists() or bool(os.environ.get("OPENAI_API_KEY"))
+    if agent == "agy":
+        # Only the exit status is needed. Never return the account or token to the hub.
+        try:
+            status = subprocess.run(["agy", "login", "--status"], stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=6)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return {0: True, 1: False}.get(status.returncode)
     if agent == "gemini":
         return (home / ".gemini" / "oauth_creds.json").exists() or bool(os.environ.get("GEMINI_API_KEY"))
     return None
@@ -317,14 +402,33 @@ def connect_mcp(agent: str, url: str, token: str) -> None:
             raise ValueError((done.stderr or done.stdout).strip()[:300] or "claude mcp add failed")
     elif agent == "codex":
         path = _codex_config()
-        path.parent.mkdir(parents=True, exist_ok=True)
         text = path.read_text(encoding="utf-8") if path.exists() else ""
+        old = tomllib.loads(text)
+        previous = old.setdefault("mcp_servers", {}).setdefault(MCP_NAME, {})
+        if not isinstance(previous, dict) or previous.keys() & {"command", "bearer_token_env_var"}:
+            raise ValueError("Check the existing AIHub transport in Codex before connecting over HTTP.")
         block = (f"[mcp_servers.{MCP_NAME}]\nurl = {json.dumps(url)}\n"
                  f"http_headers = {{ Authorization = {json.dumps(header)} }}\n")
-        # Drop an existing [mcp_servers.aihub] table (up to the next table header) and append the new one.
-        text = re.sub(rf"(?ms)^\[mcp_servers\.{MCP_NAME}\][^\[]*", "", text).rstrip()
-        path.write_text((text + "\n\n" if text else "") + block, encoding="utf-8")
-        os.chmod(path, 0o600)
+        # Keep any tool filters and approval settings even if the previous configuration failed a probe.
+        section = re.search(rf"(?ms)^\[mcp_servers\.{MCP_NAME}\][^\n]*\n(.*?)(?=^\[|\Z)", text)
+        if section:
+            keep = re.sub(r"(?m)^[ \t]*(?:url|http_headers|enabled)[ \t]*=[^\n]*\n?", "", section[1])
+            result = text[:section.start()] + block + keep + text[section.end():]
+        else:
+            result = (text.rstrip() + "\n\n" if text else "") + block
+        previous.pop("enabled", None)
+        previous.update(url=url, http_headers={"Authorization": header})
+        if tomllib.loads(result) != old:
+            raise ValueError("Cannot safely update the AIHub MCP table in config.toml.")
+        _save_mcp(path, result)
+    elif agent == "agy":
+        path = _agy_config()
+        raw = path.read_text(encoding="utf-8") if path.exists() else ""
+        data = json.loads(raw) if raw.strip() else {}
+        if not isinstance(data, dict) or not isinstance(data.get("mcpServers", {}), dict):
+            raise ValueError("Invalid Antigravity MCP configuration.")
+        data.setdefault("mcpServers", {})[MCP_NAME] = {"serverUrl": url, "headers": {"Authorization": header}}
+        _save_mcp(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
     elif agent == "gemini":
         path = Path.home() / ".gemini" / "settings.json"
         data = _json_file(path)
@@ -346,5 +450,5 @@ def agent_status(hub_mcp_url: str, presets: dict) -> list[dict]:
         out.append({**item, "presets": sorted(p for p, cmd in presets.items()
                                               if os.path.basename(shlex.split(cmd)[0]) == agent),
                     "signed_in": signed_in(agent), "mcp": url == hub_mcp_url, "mcp_url": url,
-                    "mcp_supported": agent in ("claude", "codex", "gemini")})
+                    "mcp_supported": agent in ("claude", "codex", "agy", "gemini")})
     return out

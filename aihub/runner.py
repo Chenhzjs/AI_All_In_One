@@ -18,7 +18,7 @@ from dataclasses import dataclass
 
 from aiohttp.web import HTTPBadGateway, HTTPException
 
-from . import tasks as T
+from . import tasks as T, task_status
 from .calls import Refused
 
 log = logging.getLogger("aihub.runner")
@@ -382,7 +382,8 @@ class Runner:
                 lines += [f"- [{'x' if c['done'] else ' '}] {c['text']}" for c in t["checklist"]]
         if feedback := self.review_feedback(t):
             lines += ["", "Changes requested before the next review", feedback]
-        lines += ["", "Check each numbered outcome yourself and report what you observed. Report blocked if the "
+        lines += ["", task_status.note(t, info),
+                  "", "Check each numbered outcome yourself and report what you observed. Report blocked if the "
                   "environment cannot support the task. Report done when every outcome has been confirmed.",
                   "", "If a person must act or use administrator permissions, stop before that step and end your final reply with:",
                   "AIHUB-RESULT: waiting_user",
@@ -455,7 +456,8 @@ class Runner:
                 async def on_dispatch(call_id):
                     await self.require_conversation_pane(node, session, conversation, call_id=call_id)
                 options = {"check_ready": check_ready, "on_dispatch": on_dispatch}
-            res = await self.hub.calls.ask(a, None, max_timeout=self.run_timeout, on_start=on_start, **options)
+            res = await self.hub.calls.ask(a, None, max_timeout=self.run_timeout, on_start=on_start,
+                                           task_id=tid, **options)
         except Exception as e:
             self.phase.pop(tid, None)
             detail = _run_error_detail(e)
@@ -484,7 +486,7 @@ class Runner:
         try:
             target = (request["node"], request["session"], request["call_id"])
             if request.get("mode") == "monitor":  # the user answered the agent's own prompt: just keep waiting
-                res = await self.hub.calls.monitor_task(*target, self.run_timeout)
+                res = await self.hub.calls.monitor_task(*target, self.run_timeout, guidance=request.get("guidance", ""))
             else:
                 text = (f"The user confirmed the requested operation for {tid} is complete. "
                         f"Verify the expected outcome now: {request['verify']} "
@@ -517,7 +519,8 @@ class Runner:
         self.phase[tid] = "checking_continuation"
         try:
             resume_id = request.get("resume_id", "") if request.get("mode") != "monitor" else ""
-            res = await self.hub.calls.peek(request["node"], request["session"], request["call_id"], resume_id)
+            res = await self.hub.calls.peek(request["node"], request["session"], request["call_id"], resume_id,
+                                            guidance=request.get("guidance", ""))
             if res["status"] != "done":
                 raise ContinuationPending("The original session has no confirmed reply to this continuation yet.")
             await self._finish(tid, request["node"], res, self._paused_criteria(request))
@@ -541,6 +544,8 @@ class Runner:
                        "action": action.strip(), "verify": verify.strip(), "node": node,
                        "session": res["session"], "call_id": res["call_id"],
                        "mode": "monitor" if direct_prompt else "send"}
+            if direct_prompt and res.get("guidance"):
+                request["guidance"] = res["guidance"]
             if criteria is not None:
                 request["criteria"] = list(criteria)
             self.hub.tasks.update(tid, {"status": "in_progress", "result_note": ""}, human_action=request)
@@ -653,6 +658,14 @@ class Runner:
             conn = self.hub.nodes.get(m.group(1))
             ok = bool(conn and m.group(2) in (conn.info.get("presets") or []))
             return ("pass" if ok else "fail", f"agent {m.group(2)} is {'available' if ok else 'not available'} on {m.group(1)}")
+        m = re.match(r"node\s+(\S+)\s+mcp\s+(\S+)$", q, re.I)
+        if m:
+            conn = self.hub.nodes.get(m.group(1))
+            counts = conn.info.get("mcp_tools") if conn else None
+            count = counts.get(m.group(2)) if isinstance(counts, dict) else None
+            if type(count) is int and count > 0:
+                return ("pass", f"{m.group(2)} MCP settings verified on {m.group(1)} ({count} tools)")
+            return ("fail", f"Check {m.group(2)} MCP in Setup → {m.group(1)} → Configure")
         m = re.match(r"file\s+(\S+)\s+exists", q, re.I)
         if m:
             try:
@@ -661,7 +674,7 @@ class Runner:
                 ok = False
             return ("pass" if ok else "fail", f"{m.group(1)} {'exists' if ok else 'does not exist'} in the workspace")
         return ("", "unknown hub check (supported: 'hub: node <name> online', 'hub: node <name> workspace mounted', "
-                    "'hub: node <name> agent <preset>', 'hub: file <path> exists')")
+                    "'hub: node <name> agent <preset>', 'hub: node <name> mcp <agent>', 'hub: file <path> exists')")
 
     async def start_verify(self, tid: str, node: str = "") -> dict:
         self._require_idle_task(tid)

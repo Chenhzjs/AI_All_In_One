@@ -26,7 +26,7 @@ class TranslationUpstreamError(RuntimeError):
 
 _DEFAULTS = {
     "qwen": ("https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen-mt-flash"),
-    "openai": ("https://api.openai.com/v1", "gpt-6-luna"),
+    "openai": ("https://api.openai.com/v1", ""),  # Model IDs depend on the configured endpoint.
 }
 _TARGETS = {"zh": "Chinese", "en": "English"}
 _PROMPT_TARGETS = {"zh": "简体中文", "en": "英语"}

@@ -26,16 +26,23 @@ from aiohttp import WSMsgType, web
 
 from . import __version__
 from . import tasks as T
+from . import task_rules
+from .archive import zip_listing
+from .artifact_versions import replace_artifact
+from .artifacts import project_artifacts
+from .memory_context import user_turn, delivered
+from . import discussions, memory_tools
 from .calls import Calls, Refused
-from .chat_context import ChatContext
+from .chat_context import ChatContext, shared_screen, without_memory
 from .chat_uploads import CHUNK_SIZE, STAGING_NAME, ChatUploads, UploadConflict
 from .gui import DESKTOP_TUI_NAV_ACTIONS
 from .history_store import HistoryStore
 from .onboarding import DEFAULT_SPACE, SetupRegistry
-from . import network, provision, shares
+from . import codex_models, followups, linked_chats, network, provision, shares, tmux
 from .runner import AssignmentConflict, ContinuationPending, PreviewChanged, Runner
 from .setup_probe import async_probe_workspace
-from .task_chats import TaskChatConflict, TaskChats
+from .task_chats import TaskChatConflict, TaskChats, sharing
+from .transcripts import claude_project_dir, conversation_parts
 from .translation import Translation, TranslationUnavailable, TranslationUpstreamError
 
 log = logging.getLogger("aihub.hub")
@@ -100,6 +107,11 @@ class NodeConn:
 
 
 class Hub:
+    # Only a hub serving a single local user can offer personal folders in the web resume picker.
+    local_resume_node: str | None = None
+    memories = None
+    artifact_review = None
+
     def __init__(self, cfg: dict):
         self.token = cfg["token"]
         self.root = Path(os.path.expanduser(cfg["workspace"])).resolve()
@@ -121,7 +133,12 @@ class Hub:
         self.setup = SetupRegistry(self.root, self.tasks, socket.gethostname())
         self.calls = Calls(self, cfg)
         self.runner = Runner(self, cfg)
+        self.isolation = None
         self.task_chats = TaskChats(self)
+        self._receipts = {}
+        self.collaboration = None  # local Mac, only with delegation enabled
+        self.discussions = None
+        self.linked_chats = None  # only the local Mac hub has direct access to the user's native history
         self.chat_context = ChatContext(self.task_chats)
         translation_path = None
         if cfg.get("_path"):
@@ -178,8 +195,12 @@ class Hub:
 
     @web.middleware
     async def auth_mw(self, req: web.Request, handler):
-        open_paths = ("/", "/app.js", "/task.js", "/connect.js", "/spaces.js", "/overview.js", "/network.js", "/task-timeline.js", "/style.css", "/manifest.webmanifest", "/sw.js", "/icon.svg",
-                      "/api/login")
+        if self.isolation and req.path.startswith("/isolated-mcp/") and req.match_info.route.name == "isolated_mcp":
+            return await handler(req)  # This route always verifies its own scoped bearer, even with a hub cookie.
+        open_paths = ("/", "/isolation.js", "/app.js", "/task.js", "/connect.js", "/spaces.js", "/overview.js",
+                      "/network.js", "/task-timeline.js", "/terminal-input.js", "/handoffs.js", "/library.js",
+                      "/roundtable.js", "/roundtable.css",
+                      "/style.css", "/manifest.webmanifest", "/sw.js", "/icon.svg", "/api/login")
         if req.path in open_paths or req.path.endswith(".woff2") or req.path.startswith("/install/") or self.authed(req):
             return await handler(req)
         h = req.headers.get("Authorization", "")
@@ -202,7 +223,8 @@ class Hub:
         try:
             response = await handler(req)
             if (req.method in ("POST", "PUT", "PATCH", "DELETE") and response.status < 400
-                    and req.path.startswith(("/api/", "/mcp", "/fs/")) and "upload" not in req.path):
+                    and req.path.startswith(("/api/", "/mcp", "/fs/")) and "upload" not in req.path
+                    and not req.path.startswith("/api/local-files/") and req.match_info.route.name != "options_refresh"):
                 self.changed()  # something changed: open pages redraw (see r_changes)
             return response
         except web.HTTPException:
@@ -291,6 +313,12 @@ class Hub:
             async for m in ws:
                 if m.type == WSMsgType.TEXT:
                     msg = json.loads(m.data)
+                    if (msg.get("type") == "agent_options" and isinstance(msg.get("agent_options"), dict)
+                            and all(isinstance(o, dict) for o in msg["agent_options"].values())):
+                        if conn.info.get("agent_options") != msg["agent_options"]:
+                            conn.info["agent_options"] = msg["agent_options"]
+                            self.changed()
+                        continue
                     fut = conn.pending.get(msg.get("id"))
                     if fut and not fut.done():
                         fut.set_result(msg)
@@ -330,6 +358,9 @@ class Hub:
         async def one(n):
             try:
                 ss = await self.node(n).call("list_sessions", timeout=10)
+                if self.isolation and n == "mac":
+                    for s in ss:
+                        self.isolation.decorate(n, s)
                 return [dict(s, node=n) for s in ss if self.desktop_apps or s.get("kind") != "gui"]
             except Exception as e:
                 return [{"node": n, "error": str(e)}]
@@ -339,23 +370,47 @@ class Hub:
 
     async def read(self, node: str, session: str, **kw) -> dict:
         self.check_session(session)
-        return await self.node(node).call("read", session=session, **kw)
+        page = await self.node(node).call("read", session=session, **kw)
+        return self.task_chats.restore_live(node, session, page)
 
     async def send(self, node: str, session: str, text: str, files: list[dict] | None = None, submit=True, *,
-                   conversation_id: str | None = None):
+                   conversation_id: str | None = None, isolated_header: str = "", verify_send=True):
         self.check_session(session)
+        if self.isolation and (state := self.isolation.identify(node, session)):
+            self.isolation.check_message(text, files)
+            if not await self.isolation._live(state):
+                raise TaskChatConflict("The isolated terminal changed. Refresh the chat.")
+            text = isolated_header + self.isolation.outgoing(node, session, text, binding=state["binding"])
+        elif isolated_header:
+            raise TaskChatConflict("The isolated target is no longer connected.")
         if self.task_chats.reserves(node, session):
             raise web.HTTPConflict(text=json.dumps({"error": "Check the pending quick message in Task Detail first.",
                                                     "delivery": "not_attempted"}), content_type="application/json")
+        conn = self.node(node)
+        if (verify_send and submit and node == "mac" and session.startswith("tmux:") and not files
+                and conn.info.get("delivery_receipts")):
+            return await conn.call("send_verified", session=session, text=text, timeout=40)
         binding = {"conversation_id": conversation_id} if conversation_id is not None else {}
-        return await self.node(node).call("send", timeout=180, session=session, text=text, files=files or [],
+        return await conn.call("send", timeout=180, session=session, text=text, files=files or [],
                                           submit=submit, **binding)
 
     async def launch(self, node: str, preset: str, cwd: str = "", prompt: str = "", name: str = "", *,
-                     model: str = "", effort: str = ""):
+                     model: str = "", effort: str = "", fast: bool | None = None,
+                     isolated=False, project="", task_id=""):
+        if type(isolated) is not bool or (isolated and (node != "mac" or preset != "claude" or not self.isolation)):
+            raise ValueError("Isolation is available for new local Claude agents only.")
+        conn = self.node(node)
+        opts = (conn.info.get("agent_options") or {}).get(preset, {})
+        if opts.get("agent") in ("codex", "claude") or fast is not None:
+            defaults = self.setup.agent_defaults(node).get(preset)
+            model, effort = codex_models.resolve(opts, model, effort, defaults)
+            fast = codex_models.resolve_fast(opts, model, fast, defaults)
         options = {k: v for k, v in (("model", model), ("effort", effort)) if v}
-        res = await self.node(node).call("launch", timeout=60, preset=preset, cwd=cwd, prompt=prompt, name=name,
-                                         **options)
+        if fast is not None:
+            options["fast"] = fast
+        if isolated:
+            return await self.isolation.launch(conn, project, prompt, name, options, task_id)
+        res = await conn.call("launch", timeout=60, preset=preset, cwd=cwd, prompt=prompt, name=name, **options)
         return dict(res, node=node)
 
     def store_upload(self, filename: str, data: bytes) -> dict:
@@ -383,19 +438,34 @@ class Hub:
     @staticmethod
     def _check_desktop_images(uploads) -> None:
         for name, data in uploads:
-            suffix = PureWindowsPath(name).suffix.lower()
-            if suffix == ".png" and data.startswith(b"\x89PNG\r\n\x1a\n"):
-                continue
-            if suffix in (".jpg", ".jpeg") and data.startswith(b"\xff\xd8\xff"):
-                continue
-            if suffix == ".gif" and data.startswith((b"GIF87a", b"GIF89a")):
-                continue
-            if suffix == ".webp" and data.startswith(b"RIFF") and data[8:12] == b"WEBP":
-                continue
-            raise ValueError("Desktop chats accept PNG, JPEG, WebP, and GIF images.")
+            if not followups.is_image(name, data):
+                raise ValueError("Desktop chats accept PNG, JPEG, WebP, and GIF images.")
 
+    async def _device_files(self, ids, *, node, session, desktop=False, followup=False):
+        """Keep device order when a selection mixes uploaded copies and original references."""
+        if (not isinstance(ids, list) or not all(isinstance(i, str) for i in ids)
+                or len(set(ids)) != len(ids)):
+            raise ValueError("Choose completed, distinct attachments for this message.")
+        originals = {}
+        for key in ids:
+            if key.startswith("local-"):
+                registry = getattr(self, "original_files", None)
+                if (not registry or desktop or node != "mac" or not session.startswith("tmux:")
+                        or self.node(node).info.get("original_files") is not True):
+                    raise ValueError("This chat cannot use original paths. Upload a copy instead.")
+                originals[key] = registry.reference(key, node, session)
+        saved = iter(await asyncio.to_thread(self._uploaded_chat_files, [i for i in ids if i not in originals],
+                                             desktop=desktop, followup=followup))
+        return [originals[i] if i in originals else next(saved) for i in ids]
 
-    def _uploaded_chat_files(self, ids, *, desktop: bool) -> list[dict]:
+    async def _followup_files(self, body, node="", session=""):
+        if any(body.get(k) for k in ("uploads", "workspace_files", "references", "files", "attachments")):
+            raise ValueError("While working, choose files from this device. Remove workspace links and references.")
+        if "upload_ids" not in body:
+            return []
+        return await self._device_files(body["upload_ids"], node=node, session=session, followup=True)
+
+    def _uploaded_chat_files(self, ids, *, desktop: bool, followup: bool = False) -> list[dict]:
         """Finished resumable uploads (chat_uploads.py) to attach to a message."""
         if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids) or len(set(ids)) != len(ids):
             raise ValueError("Choose completed, distinct uploads for this message.")
@@ -403,6 +473,10 @@ class Hub:
             files = [self.chat_uploads.reference(i) for i in ids]
         except FileNotFoundError:
             raise ValueError("An attached upload is missing. Select the file again.") from None
+        if followup:
+            for item in files:
+                followups.check_upload(item)
+                followups.upload_path(self.root / item["rel"], item["size"])
         if desktop:
             headers = []
             for item in files:
@@ -436,13 +510,20 @@ class Hub:
     async def handoff(self, src_node: str, src_session: str, dst_node: str, dst_session: str = "",
                       preset: str = "", note: str = "", task: str = "") -> dict:
         """Write the source conversation into the workspace and continue it in another agent."""
+        if note != "":
+            note = Calls.message_text(note)
+        if self.isolation and (self.isolation.identify(src_node, src_session)
+                               or self.isolation.identify(dst_node, dst_session)):
+            raise ValueError("Use a reviewed file exchange instead of a full handoff for isolated agents.")
         if task:
             self._check_task_changes(task, {"assignee_session"})
         src = await self.read(src_node, src_session, limit=5000)
         sess = src.get("session") or {}
-        msgs = src.get("messages") or []
+        msgs = without_memory(src.get("messages")) or []
         stamp = time.strftime("%Y%m%d-%H%M%S")
-        rel = f"handoffs/{stamp}-{src_node}-{re.sub(r'[^A-Za-z0-9]+', '-', sess.get('agent') or 'agent')}.md"
+        # Concurrent handoffs can have the same source agent and timestamp.
+        agent_slug = re.sub(r"[^A-Za-z0-9]+", "-", sess.get("agent") or "agent")
+        rel = f"handoffs/{stamp}-{src_node}-{agent_slug}-{secrets.token_hex(8)}.md"
         cwd = sess.get("cwd") or ""
         cwd_rel = self.to_rel(src_node, cwd)
         lines = [f"# Handoff {stamp}", "",
@@ -464,9 +545,10 @@ class Hub:
                     lines += [f"### {m['role']}", "", m["text"], ""]
         else:
             lines += ["(no structured transcript available; last screen follows)", "", "```",
-                      src.get("screen", "")[-15000:], "```"]
+                      shared_screen(src, 15000), "```"]
         body = "\n".join(lines) + "\n"
-        (self.root / rel).write_text(body, encoding="utf-8")
+        with (self.root / rel).open("x", encoding="utf-8") as out:
+            out.write(body)
 
         dst_info = self.node(dst_node).info
         dst_path = self.from_rel(dst_node, rel)
@@ -482,8 +564,13 @@ class Hub:
             prompt = intro + "Handoff notes:\n\n" + body[-30000:]
         if task:
             prompt += f"\nThis work belongs to task {task} (file tasks/{task}.md in the shared workspace)."
+        receipt = {}
         if dst_session:
-            await self.send(dst_node, dst_session, prompt)
+            receipt = Calls.submission(await self.send(dst_node, dst_session, prompt))
+            if "status" in receipt:
+                # Keep the referenced file available if the terminal accepted the paste late.
+                raise web.HTTPBadGateway(text=json.dumps({**receipt, "error": receipt["note"], "handoff": rel}),
+                                         content_type="application/json")
             dst_agent = next((x.get("agent") for x in await self.list_sessions(dst_node) if x.get("id") == dst_session),
                              dst_session)
             target = {"node": dst_node, "session": dst_session, "id": dst_session}
@@ -500,12 +587,14 @@ class Hub:
                                          "assignee_session": target.get("id") or dst_session})
             except (OSError, ValueError):
                 pass
-        return {"ok": True, "handoff": rel, "target": target}
+        return {"ok": True, "handoff": rel, "target": target, **receipt}
 
     # ---- tasks ----------------------------------------------------------------
     async def assign(self, tid: str, node: str, session: str = "", preset: str = "", note: str = "", *,
                      preview_revision: str | None = None, message: str | None = None) -> dict:
         """Run a task on an agent; completion is decided by verification (see runner.py)."""
+        if self.isolation and self.isolation.identify(node, session):
+            raise ValueError("Send instructions to this isolated member in the task chat.")
         task = await self.runner.start(tid, node, session, preset, note,
                                        preview_revision=preview_revision, message=message)
         return {"ok": True, "task": self._with_phase(task), "target": {"node": node, "id": session or None}}
@@ -523,6 +612,8 @@ class Hub:
         if len(matches) != 1:
             raise AssignmentConflict("The selected session is no longer available. Choose an existing agent session.")
         target = matches[0]
+        if target.get("isolation_id"):
+            raise ValueError("An isolated member cannot receive a full task assignment.")
         kind, agent = target.get("kind"), target.get("agent")
         if (kind not in ("tmux", "gui") or not session.startswith(kind + ":")
                 or target.get("is_agent") is not True or not isinstance(agent, str) or not agent.strip()
@@ -532,10 +623,10 @@ class Hub:
 
     def _conversation_connection(self, node: str, conversation: str) -> tuple[NodeConn, str]:
         agent, _, native = conversation.partition(":")
-        if agent not in ("claude", "codex") or not re.fullmatch(
+        if agent not in ("claude", "codex", "agy") or not re.fullmatch(
             r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", native,
         ):
-            raise ValueError("Choose an identified Claude Code or Codex chat.")
+            raise ValueError("Choose an identified Claude Code, Gemini or Codex chat.")
         conn = self.nodes.get(node)
         if conn is None or conn.ws.closed or conn.info.get("tmux") is not True:
             raise AssignmentConflict("The selected tmux machine is unavailable. Refresh the available chats.")
@@ -562,6 +653,8 @@ class Hub:
 
     async def reassign_conversation(self, tid: str, node: str, conversation: str, expected_node: str,
                                     expected_session: str, expected_conversation: str, resume: bool) -> dict:
+        if self.isolation and any(s.get("binding") == conversation for s in self.isolation.sessions.values()):
+            raise ValueError("An isolated conversation cannot receive a full task assignment.")
         expected = (expected_node, expected_session, expected_conversation)
         self.runner.require_assignment_change(tid, expected)
         if resume:
@@ -608,11 +701,37 @@ class Hub:
         return out
 
     def folder_stats(self) -> list[dict]:
+        """Count visible children and linked records separately, without copying either."""
+        tasks = self.tasks.all()
+        linked = {
+            "tasks": sum(t["rel"].startswith("projects/") for t in tasks),
+            "handoffs": len(self.collaboration.handoffs(tasks)) if self.collaboration else 0,
+            "memory": 0,
+            "artifacts": 0,
+        }
+        pending = 0
+        if self.memories:
+            try:
+                records = self.memories.list()
+                linked["memory"] = len(records)
+                pending = sum(r["status"] == "pending" for r in records)
+            except (OSError, ValueError, TypeError, KeyError):
+                linked["memory"] = None
+        if self.artifact_review:
+            linked["artifacts"] = self.artifact_review.cached_count(project_artifacts(self.root, tasks), tasks)
         out = []
         for d in ("projects", "tasks", "memory", "artifacts", "handoffs", "inbox"):
             p = self.root / d
-            n = len(self.tasks.files()) if d == "tasks" else sum(1 for _ in p.rglob("*") if _.is_file()) if p.is_dir() else 0
-            out.append({"name": d, "items": n})
+            try:
+                n = sum(not name.startswith(".") for name in os.listdir(p)) if not p.is_symlink() else 0
+            except OSError:
+                n = 0
+            row = {"name": d, "items": n + (linked.get(d) or 0)}
+            if d in linked:
+                row["linked"] = linked[d]
+            if d == "memory" and pending:
+                row["pending"] = pending
+            out.append(row)
         return out
 
     # ---- REST handlers ------------------------------------------------------
@@ -647,7 +766,15 @@ class Hub:
         return web.json_response(await self.translation.translate(body["text"], body["target"]), headers={"Cache-Control": "no-store"})
 
     async def r_nodes(self, req):
-        return web.json_response([dict(n.info, connected_at=n.connected_at) for n in self.nodes.values()])
+        nodes = []
+        for name, conn in self.nodes.items():
+            options = conn.info.get("agent_options") or {}
+            defaults = self.setup.agent_defaults(name)
+            effective = {p: codex_models.with_defaults(opts, defaults.get(p))
+                         for p, opts in options.items() if isinstance(opts, dict)}
+            nodes.append(dict(conn.info, connected_at=conn.connected_at, agent_options=effective,
+                              resume_all_folders=name == self.local_resume_node and conn.info.get("agent_history") is True))
+        return web.json_response(nodes)
 
     def _setup_snapshot(self):
         data = self.setup.snapshot()
@@ -841,7 +968,9 @@ class Hub:
         return record
 
     async def r_sessions(self, req):
-        return web.json_response(await self.list_sessions(req.query.get("node")))
+        sessions = await self.list_sessions(req.query.get("node"))
+        self.task_chats.annotate_sessions(sessions)
+        return web.json_response(sessions)
 
 
     async def _check_task_query(self, req) -> None:
@@ -876,7 +1005,10 @@ class Hub:
             return web.json_response(await self.task_chats.scoped_read(q["task_id"], participant, node, session, **kw))
         if q.get("view") == "conversation":
             kw["view"] = "conversation"
-        return web.json_response(await self.read(node, session, **kw))
+        snapshot = await self.read(node, session, **kw)
+        if session.startswith("tmux:"):
+            snapshot = self.task_chats.interactive_options(snapshot, node, session, q.get("task_id", ""))
+        return web.json_response(snapshot)
 
     def _desktop_tui_session(self, req) -> str:
         session = req.match_info["session"]
@@ -982,14 +1114,15 @@ class Hub:
     # History keeps only chats that belong to an AIHub project: run inside a project folder of the workspace, or linked
     # to a task (member, earlier member session, assignee). Other chats on the machines are none of AIHub's business.
     def _task_links(self) -> dict:
-        """(node, "claude:<uuid>" / "codex:<uuid>") -> (task id, project slug) for every chat linked to a task."""
+        """Map a node and native conversation to its task and project, including previous member sessions."""
         links = {}
         for t in self.tasks.all():
             rows = [r for r in t.get("task_chats") or [] if isinstance(r, dict)]
-            rows += [p for r in rows for p in r.get("previous") or [] if isinstance(p, dict)]
+            rows += [p if isinstance(p, dict) else {"node": r.get("node"), "binding": p}
+                     for r in rows for p in r.get("previous") or [] if isinstance(p, (dict, str))]
             for r in rows:
                 binding = str(r.get("binding") or "")
-                if binding.startswith(("claude:", "codex:")):
+                if binding.startswith(("claude:", "codex:", "agy:")):
                     links[(r.get("node"), binding)] = (t["id"], t.get("project") or "")
             if t.get("assignee_conversation"):
                 links[(t.get("assignee_node"), t["assignee_conversation"])] = (t["id"], t.get("project") or "")
@@ -1041,49 +1174,122 @@ class Hub:
                 log.warning("could not save a transcript from %s (%s)", node, type(error).__name__)
 
     async def read_saved_conversation(self, node, conversation, *, limit=80, before=None):
-        return await asyncio.to_thread(self.history_store.find, node, conversation, before, limit)
+        page = await asyncio.to_thread(self.history_store.find, node, conversation, before, limit)
+        if self.isolation and page and conversation.startswith("claude:"):
+            return self.isolation.restore_page(node, "", page, binding=conversation)
+        return page
+
+    def _isolated_history(self, node, path):
+        """Only the exact locally bound log is eligible. A filename alone cannot identify a project."""
+        if not self.isolation or node != "mac" or not path:
+            return None
+        for state in self.isolation.sessions.values():
+            binding = state.get("binding")
+            if not binding or not path.endswith("/" + binding.removeprefix("claude:") + ".jsonl"):
+                continue
+            expected = state.get("transcript")
+            if not expected:  # sessions started before the transcript path was recorded
+                cwd = self.isolation.base / state["id"] / "cli"
+                expected = str(claude_project_dir(str(cwd)) / (binding.removeprefix("claude:") + ".jsonl"))
+            if path == expected:
+                return state
+        return None
 
     async def r_history(self, req):
         node = req.query.get("node") or None
+        agent = req.query.get("agent") or None
+        if agent not in (None, "codex", "claude", "agy") or req.query.get("resumable", "0") not in ("0", "1"):
+            raise ValueError("Choose a supported agent and a valid history filter.")
+        resumable = req.query.get("resumable") == "1"
+        scope = req.query.get("scope", "aihub")
+        if scope not in ("aihub", "all"):
+            raise ValueError("Choose a valid history scope.")
+        all_folders = scope == "all"
+        if all_folders and (not resumable or not agent or not node or node != self.local_resume_node
+                            or "project" in req.query):
+            raise ValueError("All folders is available only when resuming a specific local CLI.")
         term = req.query.get("q", "").strip()[:200].casefold()
         try:
             limit = max(1, min(int(req.query.get("limit", 60)), 500))
             offset = max(0, int(req.query.get("offset", 0)))
         except ValueError:
             return web.json_response({"error": "Provide a valid history page."}, status=400)
-        names = [n for n in self.nodes if not node or n == node]
+        connections = {n: c for n, c in self.nodes.items() if not node or n == node}
+        if resumable and node:
+            if node not in connections or connections[node].ws.closed:
+                raise AssignmentConflict("This machine is offline. Reconnect it and try again.")
+            if connections[node].info.get("agent_history") is not True:
+                raise AssignmentConflict("Update the node in Setup before opening a conversation by ID.")
+        # Filtering the first page of mixed-agent results would hide older matches.
+        scan = 500 if agent or resumable or term else min(500, max(limit + offset, 120))
 
-        async def one(n):
+        async def one(n, conn):
+            if resumable and (conn.info.get("agent_history") is not True or conn.ws.closed):
+                return []
+            extra = {"agent": agent} if agent and conn.info.get("agent_history") is True else {}
             try:
-                return [dict(h, node=n) for h in await self.node(n).call(
-                    "history", timeout=8, limit=min(500, max(limit + offset, 120)))]
+                return [dict(h, node=n) for h in await conn.call("history", timeout=8, limit=scan, **extra)]
             except (OSError, ValueError, web.HTTPException):
+                if resumable and node:
+                    raise AssignmentConflict("Could not load conversations from this machine. Try again.") from None
                 return []
 
+        async def copies():
+            # Saved copies are readable offline, but cannot attest that a session can still be opened.
+            return [] if resumable else await asyncio.to_thread(self.history_store.list, node, limit=100000)
+
         saved, live, links = await asyncio.gather(
-            asyncio.to_thread(self.history_store.list, node, term, limit=100000),
-            asyncio.gather(*(one(n) for n in names)),
+            copies(), asyncio.gather(*(one(n, conn) for n, conn in connections.items())),
             asyncio.to_thread(self._task_links),
         )
         merged = {(h["node"], h["agent"], h.get("conversation") or h["path"]): h for h in saved}
         for group in live:
             for row in group:
-                haystack = (row.get(key) for key in ("title", "prompt", "cwd", "node", "agent"))
-                if term and not any(term in str(value or "").casefold() for value in haystack):
+                if resumable and not self._can_open_history(row, connections[row["node"]]):
                     continue
                 key = (row["node"], row["agent"], row.get("conversation") or row["path"])
                 merged[key] = {**merged.get(key, {}), **row}
         project = req.query.get("project")
         placed = []
+        fields = ("title", "prompt", "cwd", "node", "agent", "project", "task", "conversation", "id", "path")
         for h in merged.values():
+            if agent and h["agent"] != agent:
+                continue
             # Saved copies keep the place they had when saved (the machine may be offline or its mount moved since).
-            place = self._history_place(h["node"], h, links) or ({"project": h["project"], "task": h.get("task", "")}
-                                                                 if h.get("saved") and h.get("project") is not None else None)
-            if place is not None and (project is None or place["project"] == project):
-                placed.append({**h, **place})
+            place = self._history_place(h["node"], h, links)
+            if place is None and all_folders:
+                # Don't promote external chats into project history, archive them or expose their message text.
+                # Return only what the picker needs to identify and open this verified native conversation.
+                h = {k: h[k] for k in ("node", "agent", "id", "conversation", "path", "cwd", "title", "mtime",
+                                      "running", "resumable") if k in h}
+                place = {"external": True, "project": "", "task": ""}
+            if place is None and not resumable and h.get("saved") and h.get("project") is not None:
+                place = {"project": h["project"], "task": h.get("task", "")}
+            if place is None or (project is not None and place["project"] != project):
+                continue
+            row = {**h, **place}
+            if h["agent"] == "claude" and (state := self._isolated_history(h["node"], h["path"])):
+                if resumable or h.get("conversation") != state["binding"]:
+                    continue
+                row = self.isolation.restore_page(h["node"], state["session"], row, binding=state["binding"])
+            if not term or any(term in str(row.get(k) or "").casefold() for k in fields):
+                placed.append(row)
         ordered = sorted(placed, key=lambda h: (-h["mtime"], h["node"], h["path"]))
         return web.json_response([dict(h, node_online=h["node"] in self.nodes)
-                                  for h in ordered[offset:offset + limit]])
+                                  for h in ordered[offset:offset + limit]], headers={"Cache-Control": "no-store"})
+
+    def _can_open_history(self, row: dict, conn: NodeConn) -> bool:
+        if self.nodes.get(row["node"]) is not conn or conn.ws.closed:
+            return False
+        try:
+            agent, native = conversation_parts(row.get("conversation"))
+        except ValueError:
+            return False
+        path, running = row.get("path"), row.get("running")
+        return (row.get("agent") == agent and row.get("id", native) == native
+                and isinstance(path, str) and bool(path.strip())
+                and (row.get("resumable") is True or
+                     (isinstance(running, str) and bool(re.fullmatch(r"tmux:%[0-9]+", running)))))
 
     async def r_history_read(self, req):
         q, node = req.query, req.match_info["node"]
@@ -1095,16 +1301,37 @@ class Hub:
             return web.json_response({"error": "Provide a saved chat and valid history page."}, status=400)
         saved = await asyncio.to_thread(self.history_store.get, node, path, before=before, limit=limit)
         if saved is not None:
-            return web.json_response(dict(saved, saved=True, node_online=node in self.nodes))
-        if node not in self.nodes:
+            page = dict(saved, saved=True, node_online=node in self.nodes)
+        elif node not in self.nodes:
             return web.json_response({"error": "This chat hasn't been saved yet. Its source node is offline."},
                                      status=404)
-        return web.json_response(await self.node(node).call("history_read", path=path, before=before, limit=limit))
+        else:
+            page = await self.node(node).call("history_read", path=path, before=before, limit=limit)
+        if state := self._isolated_history(node, path):
+            page = self.isolation.restore_page(node, state["session"], page, binding=state["binding"])
+        return web.json_response(page, headers={"Cache-Control": "no-store"})
 
     async def r_resume(self, req):
-        b = await req.json()
-        res = await self.node(req.match_info["node"]).call("resume", timeout=60, path=b["path"])
-        return web.json_response(dict(res, node=req.match_info["node"]))
+        """Open the selected native session. This operation never sends a prompt or a follow-up."""
+        body, node = await _json(req), req.match_info["node"]
+        path = _text(body, "path")
+        if path != body["path"] or set(body) - {"path", "conversation"}:
+            raise ValueError("Provide only the original transcript path and optional conversation ID.")
+        conn = self.node(node)
+        if "conversation" not in body:
+            res = await conn.call("resume", timeout=60, path=path)
+        else:
+            conversation = body["conversation"]
+            agent, _ = conversation_parts(conversation)
+            if conn.info.get("agent_history") is not True:
+                raise AssignmentConflict("Update the node in Setup before opening a conversation by ID.")
+            res = await conn.call("resume", timeout=60, path=path, conversation=conversation)
+            if (self.nodes.get(node) is not conn or conn.ws.closed or not isinstance(res, dict)
+                    or res.get("conversation") != conversation or res.get("transcript") != path
+                    or res.get("agent") != agent or not isinstance(res.get("id"), str)
+                    or not re.fullmatch(r"tmux:%[0-9]+", res["id"])):
+                raise AssignmentConflict("Could not confirm the selected conversation. Refresh the history list.")
+        return web.json_response(dict(res, node=node))
 
 
     async def r_chat_upload(self, req):
@@ -1154,6 +1381,17 @@ class Hub:
         uploads, workspace_files, upload_ids = b.get("uploads", []), b.get("workspace_files", []), b.get("upload_ids", [])
         if not isinstance(text, str) or not isinstance(workspace_files, list) or not isinstance(submit, bool):
             raise ValueError("Provide a chat message.")
+        if "followup" in b:
+            if not submit or conversation_id is not None or not session.startswith("tmux:"):
+                raise ValueError("Choose a running terminal conversation to send guidance.")
+            files = await self._followup_files(b, node, session)
+            turn = await user_turn(self, node, text, session=session, tid=req.query.get("task_id", ""),
+                                   event=b.get("request_id"))
+            result = await self.task_chats.followup(req.query.get("task_id", ""), participant, node, session,
+                                                    text, b["followup"], b.get("expected_chat", ""), files=files)
+            return web.json_response(delivered(turn, result), status=200 if result["ok"] else 409)
+        if self.isolation and self.isolation.identify(node, session):
+            self.isolation.check_message(text, uploads or workspace_files or upload_ids or b.get("references"))
         if conversation_id is not None:  # a desktop chat pinned to one conversation
             if not session.startswith("gui:") or not isinstance(conversation_id, str) \
                     or not re.fullmatch(r"[0-9a-f]{64}", conversation_id):
@@ -1173,32 +1411,97 @@ class Hub:
                 raise ValueError("A bound desktop chat can send local images from this device.")
         else:
             await self._check_task_query(req)
+            if session.startswith("tmux:") and submit and self.runner.conversation_reserved(node, session, ""):
+                raise AssignmentConflict("Open the active task to guide its agent.")
             if workspace_files and not session.startswith("tmux:"):
                 raise ValueError("Shared workspace attachments are available in terminal chats.")
         if desktop:
             self._check_desktop_images(uploads)
         shared = [self.workspace_attachment(rel) for rel in workspace_files]
-        saved = await asyncio.to_thread(self._uploaded_chat_files, upload_ids, desktop=desktop)
+        saved = await self._device_files(upload_ids, node=node, session=session, desktop=desktop)
         files = [self.store_upload(name, data) for name, data in uploads] + shared + saved
+        turn = await user_turn(self, node, b.get("text", ""), session=session, tid=req.query.get("task_id", ""),
+                               member=row if participant is not None else None,
+                               event=b.get("request_id")) if submit else None
         if participant is None:
-            return web.json_response(await self.send(node, session, text, files, submit,
-                                                     conversation_id=conversation_id))
+            result = await self.send(node, session, text, files, submit, verify_send=False,
+                                     conversation_id=conversation_id)
+            return web.json_response(delivered(turn, result))
+        if (self.discussions and submit and not desktop and not files and not b.get("request_id")
+                and not b.get("references") and not row.get("isolation_id")):
+            if result := await self._discussion_request(tid, participant, text):
+                return web.json_response(result)
+        if submit and self.linked_chats:
+            self.linked_chats.user_request(tid, b.get("text", ""))
         outcome = await self.task_chats.dispatch(tid, row, conn, text, files=files, submit=submit,
                                                  include_task_context=b.get("include_task_context") is True)
-        return web.json_response(outcome, status=200 if outcome.get("ok") is True else 409)
+        return web.json_response(delivered(turn, outcome), status=200 if outcome.get("ok") is True else 409)
 
     async def r_keys(self, req):
         body = await _json(req)
+        if "text" in body:
+            if body.keys() != {"text"} or not re.fullmatch(r"tmux:%[0-9]+", req.match_info["session"]):
+                raise ValueError("Send text alone to a tmux terminal.")
+            tmux.validate_terminal_text(body["text"])
+            return await self._session_action(req, "keys", keys=[], text=body["text"])
+        if "codex_permissions" in body:
+            participant = self._task_chat_participant(req)
+            node, session = req.match_info["node"], req.match_info["session"]
+            if not participant or node != "mac" or len(body) != 1 or body["codex_permissions"] is not True:
+                raise ValueError("Choose one local Codex task member.")
+            tid = req.query["task_id"]
+            row, conn = await self.task_chats.scope(tid, participant, node, session, action="send")
+            if row["agent"] != "codex" or conn.info.get("codex_command_requests") is not True:
+                raise ValueError("This terminal cannot open the Codex permissions menu.")
+            self.task_chats._sending[node, session] = tid
+            try:
+                return web.json_response(await conn.call("codex_permissions", session=session,
+                                                         conversation=row["binding"]))
+            finally:
+                self.task_chats._sending.pop((node, session), None)
+        if "selection" in body:
+            # A task supplies the binding server-side. A direct chat must supply the
+            # exact native conversation that was displayed, never just a pane id.
+            participant = self._task_chat_participant(req)
+            node, session = req.match_info["node"], req.match_info["session"]
+            self.check_session(session)
+            if participant:
+                row, conn = await self.task_chats.scope(req.query["task_id"], participant, node, session, action="keys")
+                conversation = row["binding"]
+            else:
+                await self._check_task_query(req)
+                conversation = body.get("conversation")
+                conn = self.node(node)
+            if ("keys" in body or not isinstance(conversation, str) or not conversation.startswith("agy:")
+                    or not isinstance(body["selection"], list) or not body["selection"]
+                    or not isinstance(body.get("screen_hash"), str)):
+                raise TaskChatConflict("Choose one or more answers to the current Gemini question.")
+            return web.json_response(await conn.call("keys", session=session, keys=[], selection=body["selection"],
+                                                     screen_hash=body["screen_hash"], conversation=conversation))
+        if "screen_hash" in body:
+            if not re.fullmatch(r"[0-9a-f]{12}", str(body["screen_hash"] or "")):
+                raise TaskChatConflict("Refresh this request before answering.")
+            participant = self._task_chat_participant(req)
+            if not participant:
+                raise TaskChatConflict("Choose the task member first.")
+            node, session = req.match_info["node"], req.match_info["session"]
+            self.check_session(session)
+            row, conn = await self.task_chats.scope(req.query["task_id"], participant, node, session, action="keys")
+            return web.json_response(await conn.call("keys", session=session, keys=body["keys"],
+                                                     screen_hash=body["screen_hash"], conversation=row["binding"]))
         return await self._session_action(req, "keys", keys=body["keys"])
 
     async def _session_action(self, req, action: str, **kw):
         node, session = req.match_info["node"], req.match_info["session"]
         self.check_session(session)
+        row = None
         if (participant := self._task_chat_participant(req)) is not None:
-            _, conn = await self.task_chats.scope(req.query["task_id"], participant, node, session, action=action)
+            row, conn = await self.task_chats.scope(req.query["task_id"], participant, node, session, action=action)
         else:
             await self._check_task_query(req)
             conn = self.node(node)
+        if "text" in kw and ((row and row.get("isolation_id")) or (self.isolation and self.isolation.identify(node, session))):
+            raise TaskChatConflict("Send text to this isolated member through the chat composer.")
         return web.json_response(await conn.call(action, session=session, **kw))
 
 
@@ -1229,7 +1532,20 @@ class Hub:
             cwd = b.get("cwd", "")
             if b.get("cwd_rel") is not None:  # workspace-relative -> node path
                 cwd = self.from_rel(node, b["cwd_rel"]) or cwd
-        return web.json_response(await self.launch(node, b["preset"], cwd, b.get("prompt", ""), b.get("name", "")))
+        model, effort = _text(b, "model", ""), _text(b, "effort", "")
+        opts = (self.node(node).info.get("agent_options") or {}).get(b["preset"], {})
+        if opts.get("agent") not in ("codex", "claude"):
+            defaults = self.setup.agent_defaults(node).get(b["preset"])
+            model, effort = codex_models.resolve(opts, model, effort, defaults)
+        prompt = b.get("prompt", "")
+        turn = None if b.get("isolated") else await user_turn(
+            self, node, prompt, cwd=cwd, preset=opts.get("agent") or b["preset"])
+        result = await self.launch(
+            node, b["preset"], cwd, prompt, b.get("name", ""),
+            model=model, effort=effort, fast=b.get("fast"),
+            **({"isolated": b["isolated"], "project": b.get("project")} if "isolated" in b else {}),
+        )
+        return web.json_response(turn.finish(result) if turn and result.get("id") else result)
 
 
     async def r_handoff(self, req):
@@ -1249,12 +1565,51 @@ class Hub:
     async def r_handoffs(self, req):
         return web.json_response(self.handoff_list())
 
+    async def r_task_exchanges(self, req):
+        items = self.collaboration.handoffs(self.tasks.all()) if self.collaboration else []
+        return web.json_response({"items": items}, headers={"Cache-Control": "no-store"})
+
+    async def r_project_artifacts(self, req):
+        def scan():
+            tasks = self.tasks.all()
+            return project_artifacts(self.root, tasks), tasks
+        items, tasks = await asyncio.to_thread(scan)
+        result = (self.artifact_review.view(items, tasks, refresh=req.method == "POST")
+                  if self.artifact_review else {"items": [], "status": "unavailable", "total": 0})
+        return web.json_response(result, headers={"Cache-Control": "no-store"})
+
+    async def r_memories(self, req):
+        if not self.memories:
+            raise web.HTTPNotFound()
+        ident = req.match_info.get("id")
+        if req.method == "GET":
+            result = {"items": self.memories.list()}
+        elif req.method == "DELETE":
+            self.memories.delete(ident)
+            result = {"ok": True}
+        else:
+            data = await _json(req)
+            allowed = {"text", "project", "kind", "isolated"} | ({"status"} if ident else set())
+            if (not data or set(data) - allowed
+                    or any(not isinstance(v, bool if k == "isolated" else str) for k, v in data.items())
+                    or data.get("status", "active") != "active"):
+                raise ValueError("Choose a memory, scope or confirmation.")
+            if project := data.get("project"):
+                folder = self.root / "projects" / project
+                if (not re.fullmatch(r"[\w-][\w.-]{0,127}", project)
+                        or folder.resolve() != folder or not folder.is_dir()):
+                    raise ValueError("Choose an existing project.")
+            result = (self.memories.update(ident, **data) if ident
+                      else self.memories.create(_text(data, "text"), data.get("project", ""),
+                                                 kind=data.get("kind", "preference"), isolated=data.get("isolated", False)))
+        return web.json_response(result, headers={"Cache-Control": "no-store"})
+
     async def r_hub_info(self, req):
         """What this hub offers, so the web app shows only what applies (read once at start)."""
         return web.json_response({"network": self.network_service, "desktop_apps": self.desktop_apps})
 
     async def r_stats(self, req):
-        return web.json_response(self.folder_stats())
+        return web.json_response(await asyncio.to_thread(self.folder_stats), headers={"Cache-Control": "no-store"})
 
     async def r_setup(self, req):
         return web.json_response(self._setup_snapshot())
@@ -1664,25 +2019,71 @@ class Hub:
         name, body = req.match_info["node"], await _json(req)
         return web.json_response(await self._apply_workspace(name, self.node(name), _text(body, "path")))
 
+    def _record_mcp_checks(self, conn, agents):
+        if not isinstance(conn.info.get("mcp_tools"), dict):
+            return
+        results = {a["agent"]: a["mcp_tools"] for a in agents if "mcp_tools" in a}
+        counts = {name: results.get(name, 0) for name in conn.info["mcp_tools"]}
+        if conn.info["mcp_tools"] != counts:
+            conn.info["mcp_tools"] = counts
+            self.refresh_setup_tasks()
+            self.changed()
+
+    async def r_refresh_options(self, req):
+        """Refresh only a configured preset. The browser never supplies executable names or flags."""
+        name, preset = req.match_info["node"], req.match_info["preset"]
+        conn = self.node(name)
+        if (await _json(req) or conn.info.get("model_refresh") is not True
+                or preset not in conn.info.get("presets", ())):
+            raise ValueError("Choose a configured agent.")
+        result = await conn.call("refresh_options", preset=preset, timeout=45)
+        raw = result.get("options") if isinstance(result, dict) else None
+        if (self.nodes.get(name) is not conn or conn.ws.closed or preset not in conn.info.get("presets", ())
+                or not isinstance(raw, dict) or raw.get("agent") != preset or not isinstance(raw.get("models"), list)):
+            raise ValueError("The model list could not be verified.")
+        options = conn.info.setdefault("agent_options", {})
+        if result.get("stale") is False and options.get(preset) != raw:
+            options[preset] = raw
+            self.changed()
+        defaults = self.setup.agent_defaults(name).get(preset)
+        effective = codex_models.with_defaults(raw, defaults)
+        return web.json_response({"options": effective, "raw_options": raw, "stale": result.get("stale") is not False},
+                                 headers={"Cache-Control": "no-store"})
+
     async def r_agent_setup(self, req):
         """GET: each agent on a node (version, signed in, connected to AIHub) with the node's default model/effort."""
         name = req.match_info["node"]
         conn = self.node(name)
         agents = await conn.call("agent_status", timeout=60)
+        self._record_mcp_checks(conn, agents)
         return web.json_response({"agents": agents, "defaults": self.setup.agent_defaults(name),
                                   "options": conn.info.get("agent_options") or {}})
 
     async def r_agent_connect_mcp(self, req):
         name, agent = req.match_info["node"], req.match_info["agent"]
-        agents = await self.node(name).call("connect_mcp", timeout=60, agent=agent)
+        conn = self.node(name)
+        agents = await conn.call("connect_mcp", timeout=60, agent=agent)
+        self._record_mcp_checks(conn, agents)
         return web.json_response({"agents": agents, "defaults": self.setup.agent_defaults(name)})
 
     async def r_agent_defaults(self, req):
-        """POST {model, effort}: what new sessions of that preset on that node start with (empty = agent's own)."""
+        """Save preset defaults. Fast absent keeps a previous override, null restores the CLI setting."""
         name, preset, body = req.match_info["node"], req.match_info["preset"], await _json(req)
         if preset not in (self.node(name).info.get("presets") or []):
             raise ValueError(f"{name} has no agent preset {preset!r}.")
-        defaults = self.setup.set_agent_defaults(name, preset, _text(body, "model", ""), _text(body, "effort", ""))
+        previous = self.setup.agent_defaults(name).get(preset) or {}
+        opts = (self.node(name).info.get("agent_options") or {}).get(preset, {})
+        if opts.get("agent") == "claude":
+            # A missing field keeps a compatible preference. An explicit "" restores the CLI default.
+            inherited = {k: v for k, v in previous.items() if k not in body}
+            model, effort = codex_models.resolve(opts, _text(body, "model", ""), _text(body, "effort", ""), inherited)
+        else:
+            model = _text(body, "model", previous.get("model", ""))
+            effort = _text(body, "effort", previous.get("effort", ""))
+            codex_models.resolve(opts, model, effort)
+        fast = body.get("fast", previous.get("fast"))
+        codex_models.resolve_fast(opts, model, fast)
+        defaults = self.setup.set_agent_defaults(name, preset, model, effort, fast)
         return web.json_response({"defaults": defaults})
 
     async def r_node_agents(self, req):
@@ -1731,6 +2132,7 @@ class Hub:
     def _public_task(t: dict) -> dict:
         t.pop("task_chats", None)
         t.pop("task_chat_labels", None)
+        t.pop("task_chat_roles", None)
         return t
 
     def _with_phase(self, t: dict) -> dict:
@@ -1749,7 +2151,14 @@ class Hub:
             raise ContinuationPending("This task has an outstanding action in its original session.")
 
     async def r_tasks(self, req):
-        return web.json_response([self._with_phase(t) for t in self.tasks.all()])
+        tasks = [self._with_phase(t) for t in self.tasks.all()]
+        if self.discussions:
+            for task in tasks:
+                d = self.discussions.current.get(task["id"])
+                if (d and d["state"] == "active" and sharing(task)
+                        and self.discussions._belongs(d, task)):
+                    task["discussion_active"] = True
+        return web.json_response(tasks)
 
     async def r_task_verify(self, req):
         b = await req.json() if req.can_read_body else {}
@@ -1783,11 +2192,20 @@ class Hub:
         tid = req.match_info["tid"]
         if self.runner.phase.get(tid) == "loading_chat":
             raise AssignmentConflict("Stop waiting for the chat before deleting the task.")
-        if self.tasks.get(tid).get("human_action"):
+        task = self.tasks.get(tid)
+        if task.get("human_action"):
             raise ContinuationPending("This task has an outstanding action in its original session.")
         if self.task_chats.reserves_task(tid):
             raise ContinuationPending("Check the pending quick message before deleting this task.")
+        if self.linked_chats:
+            self.linked_chats.forget(tid)
         self.tasks.delete(tid)
+        if self.isolation:
+            for record in list(self.isolation.sessions.values()):
+                if record.get("task") == tid and record.get("digest"):
+                    self.isolation.revoke(record["id"])
+        if self.discussions:
+            self.discussions.forget(task)
         return web.json_response({"ok": True})
 
     async def r_task_preview_run(self, req):
@@ -1796,23 +2214,103 @@ class Hub:
                                                            b.get("preset", ""), b.get("note", "")))
 
     async def r_task_chats(self, req):
-        return web.json_response(await self.task_chats.list(req.match_info["tid"]))
+        tid = req.match_info["tid"]
+        data = await self.task_chats.list(tid)
+        if self.collaboration:
+            data["collaboration"] = self.collaboration.view(self.tasks.get(tid))
+        if getattr(self, "launch_prompts", None):
+            data.update(self.launch_prompts.view(self.tasks.get(tid)))
+        if self.discussions:
+            data["discussion"] = self.discussions.view(self.tasks.get(tid))
+        if self.linked_chats:
+            data["linked_chats"] = await self.linked_chats.live_items(tid)
+        return web.json_response(data, headers={"Cache-Control": "no-store"})
 
+    async def r_discussions(self, req):
+        return web.json_response({"items": self.discussions.recent()}, headers={"Cache-Control": "no-store"})
+
+    async def r_get_discussion(self, req):
+        task = self.tasks.get(req.match_info["tid"])
+        result = self.discussions.view(task)
+        # A long-running table usually has no new messages between two polls.
+        if (current := result["current"]) and current.get("updated"):
+            version = f'{current["id"]}.{current["updated"]}.{int(result["enabled"])}'
+            if req.query.get("since") == version:
+                result = {"unchanged": True}
+        return web.json_response(result, headers={"Cache-Control": "no-store"})
+
+    async def r_discussion(self, req):
+        try:
+            result = await self.discussions.action(req.match_info["tid"], await _json(req))
+        except Refused as exc:
+            raise TaskChatConflict(str(exc)) from exc
+        return web.json_response(result, headers={"Cache-Control":"no-store"})
+
+    async def _discussion_request(self, tid, participant, text):
+        try:
+            return await self.discussions.from_message(tid, participant, text)
+        except Refused as exc:
+            raise TaskChatConflict(str(exc)) from exc
+
+    async def r_task_lead(self, req):
+        body = await _json(req)
+        participant = "" if body.get("participant") == "" else _text(body, "participant")
+        return web.json_response(await self.task_chats.set_lead(req.match_info["tid"], participant))
 
     async def r_task_chat_add(self, req):
         body = await _json(req)
-        return web.json_response(await self.task_chats.add(req.match_info["tid"], body["node"], body["session"]))
+        return web.json_response(await self.task_chats.add(req.match_info["tid"], body["node"], body["session"],
+                                                           conversation=body.get("conversation"),
+                                                           **({"role": body["role"]} if "role" in body else {})))
+
+    async def r_task_chat_history(self, req):
+        q = req.query
+        if set(q) - {"before", "limit"} or not all(re.fullmatch(r"[0-9]{1,18}", v) for v in q.values()):
+            raise ValueError("Only a history page size and an optional message offset are allowed.")
+        limit = int(q.get("limit", 80))
+        if not 1 <= limit <= 200:
+            raise ValueError("Choose between 1 and 200 messages.")
+        page = await self.task_chats.history(req.match_info["tid"], req.match_info["participant"],
+                                             limit=limit, before=int(q["before"]) if "before" in q else None)
+        return web.json_response(page, headers={"Cache-Control": "no-store"})
+
+    async def r_task_chat_resume(self, req):
+        if await _json(req):
+            raise ValueError("Resume only the conversation already linked to this member.")
+        result = await self.task_chats.resume(req.match_info["tid"], req.match_info["participant"])
+        return web.json_response(result, headers={"Cache-Control": "no-store"})
 
 
     async def r_task_chat_rename(self, req):
-        """PATCH a member: {label} renames, {model, effort} restarts its session with those settings."""
+        """A label or role change never restarts a member. Model settings still require a restart."""
         tid, member, body = req.match_info["tid"], req.match_info["participant"], await _json(req)
-        if "model" in body or "effort" in body:
-            result = await self.task_chats.configure(tid, member, model=_text(body, "model", ""),
-                                                     effort=_text(body, "effort", ""))
-            if "label" not in body:
+        if "command_requests" in body:
+            if len(body) != 1 or body["command_requests"] is not True:
+                raise ValueError("Enable command requests separately for one idle Codex member.")
+            return web.json_response(await self.task_chats.configure(tid, member, command_requests=True))
+        if "reload_mcp" in body:
+            if len(body) != 1 or body["reload_mcp"] is not True:
+                raise ValueError("Reload MCP separately from member changes.")
+            return web.json_response(await self.task_chats.configure(tid, member, reload_mcp=True))
+        if "role" in body:
+            self.task_chats.validate_role(body["role"])
+            if "session" in body:
+                current = await self.task_chats._member(tid, member)
+                if current["session"] != body["session"]:
+                    raise TaskChatConflict("The member's session changed. Refresh this task.")
+        restart = body.keys() & {"model", "effort", "fast"}
+        if restart:
+            settings = {k: _text(body, k, "") for k in ("model", "effort") if k in body}
+            if "fast" in body:
+                settings["fast"] = body["fast"]
+            result = await self.task_chats.configure(tid, member, **settings)
+            if not body.keys() & {"label", "role"}:
                 return web.json_response(result)
-        return web.json_response(await self.task_chats.rename(tid, member, body["label"]))
+        if "role" in body:
+            name = {"name": body["label"]} if "label" in body else {}
+            return web.json_response(await self.task_chats.rename(
+                tid, member, role=body["role"], session=None if restart else body.get("session"), **name))
+        return web.json_response(await self.task_chats.rename(tid, member, _text(body, "label")))
 
     async def r_task_member_remove(self, req):
         return web.json_response(await self.task_chats.remove(req.match_info["tid"], req.match_info["participant"]))
@@ -1820,10 +2318,17 @@ class Hub:
     async def r_task_member_start(self, req):
         """POST {node, preset, model?, effort?, name?, text?, replace?}: start a session as a task member."""
         b = await _json(req)
-        return web.json_response(await self.task_chats.start(
-            req.match_info["tid"], _text(b, "node"), _text(b, "preset"), model=_text(b, "model", ""),
+        text = b.get("text") if isinstance(b.get("text"), str) else ""
+        if self.linked_chats:
+            self.linked_chats.user_request(req.match_info["tid"], text)
+        tid, node, preset = req.match_info["tid"], _text(b, "node"), _text(b, "preset")
+        turn = None if b.get("isolated") else await user_turn(self, node, text, tid=tid, preset=preset)
+        result = await self.task_chats.start(
+            tid, node, preset, model=_text(b, "model", ""),
             effort=_text(b, "effort", ""), name=_text(b, "name", ""), replace=_text(b, "replace", ""),
-            text=b.get("text") if isinstance(b.get("text"), str) else ""))
+            text=text, fast=b.get("fast"), **({"role": b["role"]} if "role" in b else {}),
+            **({"isolated": b["isolated"]} if "isolated" in b else {}))
+        return web.json_response(turn.finish(result) if turn else result)
 
     async def r_task_chat_context(self, req):
         result = await self.chat_context.search(req.match_info["tid"], req.query.get("q", ""),
@@ -1833,13 +2338,30 @@ class Hub:
 
     async def r_task_chat_message(self, req):
         tid, body = req.match_info["tid"], await _json(req)
-        participant, text = body.get("participant"), body.get("text")
-        if not isinstance(participant, str) or not isinstance(text, str) or not text.strip():
+        participant, text = body.get("participant"), body.get("text", "")
+        if not isinstance(participant, str) or not isinstance(text, str) or ("followup" not in body and not text.strip()):
             raise ValueError("Choose an agent and enter a message.")
+        row = await self.task_chats._member(tid, participant)
+        turn = await user_turn(self, row["node"], text, session=row["session"], tid=tid, member=row,
+                               event=body.get("request_id"))
+        if "followup" in body:
+            files = await self._followup_files(body, row["node"], row["session"])
+            result = await self.task_chats.followup(tid, participant, row["node"], row["session"], text,
+                                                    body["followup"], files=files)
+            return web.json_response(delivered(turn, result), status=200 if result["ok"] else 409)
+        if self.isolation and row.get("isolation_id"):
+            self.isolation.check_message(text, body.get("references") or body.get("upload_ids")
+                                         or body.get("workspace_files") or body.get("uploads"))
+        if (self.discussions and not row.get("isolation_id") and not body.get("references")
+                and not body.get("request_id") and not body.get("upload_ids") and not body.get("files")):
+            if result := await self._discussion_request(tid, participant, text):
+                return web.json_response(result)
         context = await self.chat_context.resolve(tid, body.get("references", []), exclude_participant=participant)
+        if self.linked_chats:
+            self.linked_chats.user_request(tid, text)
         outcome = await self.task_chats.send(tid, participant, text, context=context,
                                              include_task_context=body.get("include_task_context") is True)
-        return web.json_response(outcome, status=200 if outcome.get("ok") is True else 409)
+        return web.json_response(delivered(turn, outcome), status=200 if outcome.get("ok") is True else 409)
 
 
     async def r_task_chat_acknowledge(self, req):
@@ -1895,7 +2417,16 @@ class Hub:
         if p.suffix.lower() not in (".md", ".txt"):
             raise web.HTTPBadRequest(text='{"error":"only .md and .txt files can be edited here"}', content_type="application/json")
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(await req.text(), encoding="utf-8")
+        text = await req.text()
+        if req.headers.get("If-None-Match") == "*":
+            try:
+                with p.open("x", encoding="utf-8") as out:
+                    out.write(text)
+            except FileExistsError:
+                raise ValueError("A file with that name already exists. Choose another name.") from None
+        else:
+            p.write_text(text, encoding="utf-8")
+        self.changed()
         return web.json_response({"ok": True})
 
     # workspace files
@@ -1920,6 +2451,11 @@ class Hub:
         rel = "" if p == self.root else p.relative_to(self.root).as_posix()
         return web.json_response({"path": rel, "items": items})
 
+    async def r_fs_archive(self, req):
+        rel = req.query.get("path", "")
+        listing = await asyncio.to_thread(lambda: zip_listing(self.safe_path(rel)))
+        return web.json_response(listing, headers={"Cache-Control": "no-store"})
+
     async def r_fs_get(self, req):
         p = self.safe_path(req.match_info["path"])
         if not p.is_file():
@@ -1931,15 +2467,44 @@ class Hub:
                                             "Content-Security-Policy": "sandbox"})
 
     async def r_fs_upload(self, req):
-        d = self.safe_path(req.query.get("path", ""))
-        d.mkdir(parents=True, exist_ok=True)
-        saved = []
+        raw = req.query.get("path", "").strip("/")
+        d = self.safe_path(raw)
+        shared = os.name == "posix" and (raw == "artifacts" or raw.startswith("artifacts/"))
+        target = req.query.get("replace")
+        if shared and d != self.root / raw:
+            raise ValueError("Upload to a shared folder without links.")
+        if target is not None and (not shared or not target or Path(target).name != target or "\\" in target):
+            raise ValueError("Choose a file in the shared Artifacts folder.")
+        if not shared:
+            d.mkdir(parents=True, exist_ok=True)
+        saved, replaced = [], []
+        replacement = None
         async for part in await req.multipart():
-            if part.filename:
-                name = Path(part.filename).name
-                (d / name).write_bytes(await part.read(decode=False))
-                saved.append(name)
-        return web.json_response({"saved": saved})
+            if not part.filename:
+                continue
+            name = Path(part.filename).name
+            if target is not None:
+                if replacement is not None or Path(target).suffix.casefold() != Path(name).suffix.casefold():
+                    raise ValueError("Select one new file of the same type.")
+                # Validate the complete multipart request before overwriting anything.
+                replacement = await part.read(decode=False)
+                continue
+            content = await part.read(decode=False)
+            if shared:
+                if await asyncio.to_thread(replace_artifact, self.root, f"{raw}/{name}", content):
+                    replaced.append(name)
+            else:
+                (d / name).write_bytes(content)
+            saved.append(name)
+        if target is not None:
+            if replacement is None:
+                raise ValueError("Choose a replacement file.")
+            await asyncio.to_thread(replace_artifact, self.root, f"{raw}/{target}", replacement, require_existing=True)
+            saved.append(target)
+            replaced.append(target)
+        if saved:
+            self.changed()
+        return web.json_response({"saved": saved, "replaced": replaced})
 
     # ---- MCP (streamable HTTP, JSON responses) -------------------------------
     async def r_mcp(self, req):
@@ -1956,6 +2521,17 @@ class Hub:
         r = await self.mcp_one(msg, ctx)
         return web.json_response(r) if r is not None else web.Response(status=202)
 
+    def _agent_rules(self, ctx: dict, task: dict | None = None) -> str:
+        # Local CLI only. Other clients and isolated members keep their own protocol.
+        policy = ctx.get("policy")
+        if (not self.linked_chats or ctx.get("node") or not policy or not policy.node_ok("mac")
+                or not {"read", "tasks"} <= policy.allow):
+            return ""
+        return task_rules.instructions(shared=task is None or sharing(task),
+                                       delegate=bool(self.collaboration and "send" in policy.allow),
+                                       project=task is None or bool(task.get("project")),
+                                       memory=memory_tools.enabled(self, ctx))
+
     async def mcp_one(self, m: dict, ctx: dict):
         mid, method, params = m.get("id"), m.get("method"), m.get("params") or {}
         if mid is None:
@@ -1966,15 +2542,30 @@ class Hub:
                           "capabilities": {"tools": {}},
                           "serverInfo": {"name": "aihub", "version": __version__},
                           "instructions": MCP_INSTRUCTIONS}
+                if rules := self._agent_rules(ctx):
+                    result["instructions"] += "\n规则遗失时用 get_task(id) 查看 agent_rules。\n" + rules
             elif method == "ping":
                 result = {}
             elif method == "tools/list":
-                result = {"tools": [t for t in MCP_TOOLS if ctx["policy"].tool_ok(t["name"])]}
+                tools = MCP_TOOLS
+                if self.linked_chats and not ctx.get("node") and ctx["policy"].node_ok("mac"):
+                    tools = tools + linked_chats.TOOLS
+                    if memory_tools.enabled(self, ctx):
+                        tools = [memory_schema(t) if t["name"] == "update_task" else t for t in tools]
+                        tools += memory_tools.TOOLS
+                    if self.collaboration:
+                        tools = tools + [TASK_FILES_TOOL, CHECK_DELIVERY_TOOL]
+                        if self.discussions:
+                            tools.append(discussions.TOOL)
+                result = {"tools": [t for t in tools if ctx["policy"].tool_ok(t["name"])]}
             elif method == "tools/call":
                 args = params.get("arguments") or {}
                 ctx["policy"].check(params["name"], args)
                 data = await self.mcp_tool(params["name"], args, ctx)
-                result = {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=1)}]}
+                payload = json.dumps(data, ensure_ascii=False, indent=1)
+                if self.collaboration:
+                    payload = self.collaboration.redact(payload)
+                result = {"content": [{"type": "text", "text": payload}]}
             else:
                 return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"unknown method {method}"}}
         except Refused as e:
@@ -1986,16 +2577,121 @@ class Hub:
         return {"jsonrpc": "2.0", "id": mid, "result": result}
 
     async def mcp_tool(self, name: str, a: dict, ctx: dict):
+        # Bind opaque receipt IDs to the original credential, caller (when supplied)
+        # and node connection. They never appear in the public roster or task file.
+        try:
+            result = await self._mcp_tool(name, a, ctx)
+        except web.HTTPBadGateway as exc:
+            if name == "handoff" and exc.content_type == "application/json":
+                self._track_receipt(name, a, ctx, json.loads(exc.text))
+            raise
+        if name in {"ask_agent", "send_to_session", "handoff"} and isinstance(result, dict):
+            self._track_receipt(name, a, ctx, result)
+        return result
+
+    def _track_receipt(self, name, args, ctx, result):
+        ident = result.get("delivery_id")
+        target = args.get("dst_session" if name == "handoff" else "session") or ""
+        if (not isinstance(ident, str) or not re.fullmatch("[a-f0-9]{32}", ident)
+                or args.get("dst_node" if name == "handoff" else "node") != "mac"
+                or target.startswith("delivery:") or not self.collaboration):
+            return
+        owner = (ctx["policy"], ctx.get("caller", ""), self.nodes.get("mac"))
+        exchange = result.get("id") if target.startswith("task:") else None
+        self._receipts[ident] = (owner, target, exchange)
+        asyncio.get_running_loop().call_later(180, self._receipts.pop, ident, None)
+
+    async def _check_receipt(self, a, ctx):
+        ident, recover = a.get("delivery_id"), a.get("recover", False)
+        policy = ctx["policy"]
+        if (not isinstance(ident, str) or type(recover) is not bool or set(a) - {"delivery_id", "recover"}
+                or not self.collaboration or ctx.get("node") or not policy.node_ok("mac")
+                or not {"read", "send"} <= policy.allow):
+            raise Refused("Use a recent local delivery_id and an optional boolean recover.")
+        ticket = self._receipts.get(ident)
+        if not ticket:
+            return {"ok": False, "delivery": "expired", "can_recover": False}
+        (credential, caller, conn), target, exchange = ticket
+        if (credential is not policy or caller != ctx.get("caller", "") or not conn
+                or conn is not self.nodes.get("mac")):
+            raise Refused("Check from the original sending client.")
+        if exchange:
+            return await self.collaboration.check_delivery(exchange, ident, recover)
+        if recover and (self.task_chats.reserves("mac", target)
+                        or any(c.target == ("mac", target) for c in self.calls.active.values())):
+            raise Refused("Another delivery is active in this terminal.")
+        result = await conn.call("check_delivery", delivery_id=ident, recover=recover, timeout=15)
+        if not isinstance(result, dict) or result.get("delivery_id") != ident:
+            raise Refused("Unexpected delivery receipt.")
+        return result
+
+    async def _mcp_tool(self, name: str, a: dict, ctx: dict):
         pol = ctx["policy"]
+        # Private clients have a separate credential and file-only endpoint. Also reject an identified
+        # private caller here before any shared history, delegation or fire-and-forget tool can run.
+        caller = None
+        if self.isolation and ctx.get("caller", "").startswith("mac/") and self.isolation.panes:
+            caller = await self.calls.resolve_caller(ctx["caller"])
+            target = caller or ("mac", ctx["caller"].partition("/")[2])
+            if self.isolation.identify(*target):
+                raise Refused("Isolated members may only use their private file tools and authorized memory lookups.")
+        if name == "start_discussion":
+            if not self.discussions or not self.collaboration:
+                raise Refused("Task discussions are disabled.")
+            return await self.discussions.tool(a, ctx)
+        if name in memory_tools.NAMES:
+            return await memory_tools.call(self, name, a, ctx)
+        if name == "check_delivery":
+            return await self._check_receipt(a, ctx)
+        if name == "ask_agent" and str(a.get("session", "")).startswith("delivery:"):
+            # Older clients cache the tool list. This alias never accepts a terminal ID or arbitrary key.
+            if (a.get("node") != "mac" or a.get("wait") is not False or a.get("text") not in ("check", "recover")
+                    or set(a) - {"node", "session", "wait", "text"}):
+                raise Refused("Use check_delivery with the receipt from the original send.")
+            return await self._check_receipt({"delivery_id": a["session"].partition(":")[2],
+                                              "recover": a["text"] == "recover"}, ctx)
+        if name in linked_chats.TOOL_NAMES:
+            if not self.linked_chats or ctx.get("node") or not pol.node_ok("mac"):
+                raise Refused("Local history is unavailable to this client.")
+            return await self.linked_chats.tool(name, a)
+        if name == "task_files":
+            if not self.collaboration:
+                raise Refused("Task file coordination is unavailable.")
+            return await self.collaboration.files(a, ctx)
+        if name in {"ask_agent", "start_agent"}:
+            session = a.get("session", "")
+            # Older MCP clients know "session" but not "source". A bare return address
+            # with a preset means a new member, never a message to the existing sender.
+            alias = bool(a.get("preset") and str(session).startswith("task:"))
+            if "source" in a and session:
+                raise Refused("Choose a task source or a target session, not both.")
+            source = session if alias else a.get("source")
+            if ("source" not in a and not session and a.get("preset") and a.get("node") == "mac"
+                    and self.collaboration):
+                source = await self.collaboration.caller_source(ctx)
+            if source is not None or "source" in a:
+                if not self.collaboration:
+                    raise Refused("Task delegation is unavailable.")
+                if name == "start_agent":
+                    a = dict(a, wait=False, text=a.get("prompt") or "等待用户消息，暂不执行任务。")
+                return await self.collaboration.spawn(a, ctx, source)
+        if name == "ask_agent" and str(a.get("session", "")).startswith("task:"):
+            if not self.collaboration:
+                raise Refused("Task reply routing is unavailable.")
+            return await self.collaboration.ask(a, ctx)
         if name in {"ask_agent", "send_to_session"}:
+            a = dict(a, text=Calls.message_text(a.get("text")))
             wait = a.get("wait", True) if name == "ask_agent" else False
             if not isinstance(wait, bool):
                 raise ValueError("wait must be true or false.")
             if not wait:
                 if not a.get("session"):
                     raise ValueError("An existing session is required when wait is false.")
+                if self.isolation and self.isolation.identify(a["node"], a["session"]):
+                    from .calls import check_isolated_text
+                    check_isolated_text(a["text"], a)
                 return await self.send(a["node"], a["session"], a["text"])
-            caller = await self.calls.resolve_caller(ctx.get("caller", ""))
+            caller = caller or await self.calls.resolve_caller(ctx.get("caller", ""))
             return await self.calls.ask(a, caller)
         if name == "list_sessions":
             return [{k: s.get(k) for k in ("node", "id", "name", "agent", "cwd", "is_agent", "state", "error")}
@@ -2007,14 +2703,18 @@ class Hub:
             n = int(a.get("last", 10))
             r = await self.read(a["node"], a["session"], limit=max(n, 1))
             msgs = r.get("messages")
-            return {"agent": r["session"].get("agent"), "messages": msgs[-n:] if msgs else None,
-                    "screen": None if msgs else r.get("screen", "")[-6000:]}
+            return {"agent": r["session"].get("agent"), "messages": without_memory(msgs[-n:]) if msgs else None,
+                    "screen": None if msgs or r["session"].get("isolation_id") else shared_screen(r, 6000)}
         if name == "search_task_replies":
             self.task_chats._require_sharing(a["id"])
             return await self.chat_context.search(a["id"], a["query"], node_allowed=pol.node_ok,
                                                   role=a.get("role", "assistant"))
         if name == "task_brief":
-            return await self.task_chats.task_brief(a["id"])
+            brief = await self.task_chats.task_brief(a["id"])
+            if self.linked_chats and not ctx.get("node") and pol.node_ok("mac"):
+                brief["linked_chats"] = await self.linked_chats.live_items(a["id"])
+                self.task_chats._require_sharing(a["id"])
+            return brief
         if name == "read_member":
             return await self.task_chats.read_member(a["id"], a["member"], before=a.get("before"),
                                                      limit=a.get("limit", 40), session=int(a.get("session", 0)))
@@ -2032,10 +2732,17 @@ class Hub:
             return [{k: t[k] for k in ("id", "title", "status", "project", "priority", "assignee", "due", "tags", "rel")}
                     for t in ts]
         if name == "get_task":
-            return self._public_task(self.tasks.get(a["id"]))
+            task = self.tasks.get(a["id"])
+            public = self._public_task(task)
+            # Existing CLI processes can recover the rules using their cached tool schema.
+            if rules := self._agent_rules(ctx, task):
+                public.pop("agent_rules", None)
+                return {"agent_rules": rules, **public}
+            return public
         if name == "create_task":
             return self._public_task(self.tasks.create({k: v for k, v in a.items() if k != "acceptance_source"}))
         if name == "update_task":
+            suggestion = a.pop("memory", None)
             if "summary" in a:  # who wrote the Status: the caller's task member name, else its machine
                 a["summary_by"] = await self._caller_label(a["id"], ctx)
             wants_done = a.get("status") == "done"
@@ -2050,7 +2757,22 @@ class Hub:
                                "Use verify_task to request an independent review.")
             if a.get("progress"):
                 t = self.tasks.log(a["id"], a["progress"], "agent")
+            if suggestion is not None:
+                # Never let a suggestion change task metadata or block its progress receipt.
+                proposed = False
+                if memory_tools.enabled(self, ctx) and sharing(t):
+                    try:
+                        saved_item = self.memories.write(suggestion, t.get("project", ""), task=t["id"], kind="preference")
+                        proposed = saved_item["status"] == "active"
+                    except (ValueError, OSError, TypeError, KeyError):
+                        pass
+                t = dict(t, memory_proposed=proposed, memory_saved=proposed)
             t = self._public_task(t)
+            if isinstance(a.get("summary"), str):
+                # Store.save rereads the actual file. Put the receipt before the potentially long activity log.
+                saved = t.get("summary") == T.clean({"summary": a["summary"]})["summary"]
+                t = {"summary_saved": saved, "id": t["id"], "summary_at": t.get("summary_at"),
+                     "summary": t.get("summary"), **t}
             return dict(t, note=ctx["note"]) if ctx.get("note") else t
         if name == "verify_task":
             return self._public_task(await self.runner.start_verify(a["id"], a.get("node", "")))
@@ -2060,6 +2782,30 @@ class Hub:
             return await self.handoff(a["src_node"], a["src_session"], a["dst_node"], a.get("dst_session", ""),
                                       a.get("preset", ""), a.get("note", ""), a.get("task", ""))
         raise ValueError(f"unknown tool {name}")
+
+    async def r_exchange_detail(self, req):
+        try:
+            read = self.collaboration.handoff_detail if req.query.get("view") == "handoff" else self.collaboration.detail
+            data = await read(req.match_info["tid"], req.match_info["exchange"])
+        except Refused as exc:
+            raise TaskChatConflict(str(exc)) from exc
+        return web.json_response(data, headers={"Cache-Control": "no-store"})
+
+    async def r_retry_exchange(self, req):
+        body = await _json(req)
+        try:
+            result = await self.collaboration.retry(req.match_info["tid"], req.match_info["exchange"],
+                                                    body.get("token"))
+        except Refused as exc:
+            raise TaskChatConflict(str(exc)) from exc
+        return web.json_response(result)
+
+    async def r_dismiss_exchanges(self, req):
+        body = await _json(req)
+        return web.json_response(self.collaboration.dismiss(req.match_info["tid"], body.get("ids")))
+
+    async def r_cancel_exchange(self, req):
+        return web.json_response(self.collaboration.cancel(req.match_info["tid"], req.match_info["exchange"]))
 
     def app(self) -> web.Application:
         app = web.Application(middlewares=[self.auth_mw, self.errors_mw], client_max_size=200 * 1024 * 1024)
@@ -2078,6 +2824,7 @@ class Hub:
         r.add_delete("/api/setup/nodes/{node}/token", self.r_node_revoke)
         r.add_delete("/api/setup/{kind:machines|nodes}/{key}", self.r_setup_remove)
         r.add_post("/api/nodes/{node}/agents", self.r_node_agents)
+        r.add_post("/api/nodes/{node}/agent-options/{preset}/refresh", self.r_refresh_options, name="options_refresh")
         r.add_get("/api/setup/nodes/{node}/agents", self.r_agent_setup)
         r.add_post("/api/setup/nodes/{node}/agents/{agent}/mcp", self.r_agent_connect_mcp)
         r.add_post("/api/setup/nodes/{node}/agents/{agent}/hidden", self.r_node_hide_agent)
@@ -2121,9 +2868,17 @@ class Hub:
         r.add_post("/api/launch", self.r_launch)
         r.add_post("/api/handoff", self.r_handoff)
         r.add_get("/api/fs", self.r_fs_list)
+        r.add_get("/api/fs/archive", self.r_fs_archive)
         r.add_post("/api/fs/upload", self.r_fs_upload)
         r.add_get("/fs/{path:.+}", self.r_fs_get)
         r.add_get("/api/handoffs", self.r_handoffs)
+        r.add_get("/api/task-exchanges", self.r_task_exchanges)
+        r.add_get("/api/project-artifacts", self.r_project_artifacts)
+        r.add_post("/api/project-artifacts/review", self.r_project_artifacts)
+        r.add_get("/api/memories", self.r_memories)
+        r.add_post("/api/memories", self.r_memories)
+        r.add_patch("/api/memories/{id}", self.r_memories)
+        r.add_delete("/api/memories/{id}", self.r_memories)
         r.add_get("/api/history", self.r_history)
         r.add_get("/api/nodes/{node}/history", self.r_history_read)
         r.add_post("/api/nodes/{node}/resume", self.r_resume)
@@ -2139,7 +2894,21 @@ class Hub:
         r.add_delete("/api/tasks/{tid}", self.r_task_delete)
         r.add_post("/api/tasks/{tid}/preview-run", self.r_task_preview_run)
         r.add_get("/api/tasks/{tid}/chats", self.r_task_chats)
+        r.add_post("/api/tasks/{tid}/lead", self.r_task_lead)
+        if self.collaboration:
+            app.cleanup_ctx.append(self.collaboration.run)
+            if self.discussions:
+                app.cleanup_ctx.append(self.discussions.run)
+                r.add_get("/api/discussions", self.r_discussions)
+                r.add_get("/api/tasks/{tid}/discussion", self.r_get_discussion)
+                r.add_post("/api/tasks/{tid}/discussion", self.r_discussion)
+            r.add_post("/api/tasks/{tid}/exchanges/dismiss", self.r_dismiss_exchanges)
+            r.add_get("/api/tasks/{tid}/exchanges/{exchange}", self.r_exchange_detail)
+            r.add_post("/api/tasks/{tid}/exchanges/{exchange}/retry", self.r_retry_exchange)
+            r.add_post("/api/tasks/{tid}/exchanges/{exchange}/cancel", self.r_cancel_exchange)
         r.add_post("/api/tasks/{tid}/chats", self.r_task_chat_add)
+        r.add_get("/api/tasks/{tid}/chats/{participant}/history", self.r_task_chat_history)
+        r.add_post("/api/tasks/{tid}/chats/{participant}/resume", self.r_task_chat_resume)
         r.add_post("/api/tasks/{tid}/summary", self.r_task_summary_request)
         r.add_patch("/api/tasks/{tid}/chats/{participant}", self.r_task_chat_rename)
         r.add_delete("/api/tasks/{tid}/chats/{participant}", self.r_task_member_remove)
@@ -2176,6 +2945,36 @@ MCP_INSTRUCTIONS = ("AIHub connects the user's AI agents across machines. Use li
                     "If your message started with '[AIHub call <id> …]', you were called by another agent: answer in "
                     "your final message and pass call_id=<id> to any ask_agent you make.")
 _S = {"type": "string"}
+_ASSIGNMENT = {
+    "type": "string",
+    "description": "For delegation, use one or two sentences with the goal and any actual constraints or prohibitions. "
+                   "Keep explicit user requirements. Leave the method to the recipient. Omit chat history and logs.",
+}
+CHECK_DELIVERY_TOOL = {
+    "name": "check_delivery",
+    "description": "Check a recent local ask_agent delivery by delivery_id. If unconfirmed, use recover=true "
+                   "to submit a verified unchanged draft once. Never resend the message. A receipt confirms "
+                   "the user turn, not completion. Receipts expire after three minutes.",
+    "inputSchema": {"type": "object", "required": ["delivery_id"], "additionalProperties": False,
+                    "properties": {"delivery_id": {"type": "string"}, "recover": {"type": "boolean", "default": False}}},
+}
+
+TASK_FILES_TOOL = {
+    "name": "task_files",
+    "description": "Coordinate shared project edits. Claim specific files before editing, renew within 30 minutes "
+                   "and release after. Use the latest return address for this task and chat as source, "
+                   "including after follow-up guidance. If ok=false wait, "
+                   "claim again, and reread before editing. Reservations are advisory.",
+    "inputSchema": {"type": "object", "required": ["source", "action", "paths"],
+                    "properties": {"source": _S, "action": {"type": "string", "enum": ["claim", "release"]},
+                                   "paths": {"type": "array", "items": _S, "minItems": 1, "maxItems": 64}}}}
+def memory_schema(tool):
+    schema = tool["inputSchema"]
+    prop = {"type": "string", "maxLength": 240,
+            "description": "Save one durable preference or project convention immediately. No progress or secrets."}
+    return {**tool, "inputSchema": {**schema, "properties": {**schema["properties"], "memory": prop}}}
+
+
 MCP_TOOLS = [
     {"name": "list_nodes", "description": "List connected machines and the agents they can start.",
      "inputSchema": {"type": "object", "properties": {}}},
@@ -2202,23 +3001,25 @@ MCP_TOOLS = [
      "inputSchema": {"type": "object", "required": ["id", "member"], "properties": {
          "id": _S, "member": _S, "before": {"type": "integer"}, "limit": {"type": "integer"},
          "session": {"type": "integer"}}}},
-    {"name": "ask_agent", "description": "Send a message to an agent on any reachable machine. By default, wait for "
-                                         "its answer. Give an idle session from list_sessions, or a preset to start a new "
-                                         "agent. Set wait=false with an existing session to return after the node handles the send. "
-                                         "For a nested call that waits, pass the call_id from the '[AIHub call …]' line. "
-                                         "Waiting calls are refused if they would loop, go too deep, or target a busy agent.",
+    {"name": "ask_agent", "description": "Give an idle session or a new preset a brief goal and constraints. "
+                                         "Waits for the answer by default. Use wait=false for a notification "
+                                         "or to launch a shared task member in the background. On Mac, start a task "
+                                         "member with preset and source=your latest task return address. The child gets its own address. "
+                                         "For automatic replies from a teammate use node=mac, wait=false and "
+                                         "session=task return address + ':' + @handle. For a nested waiting call pass "
+                                         "call_id from [AIHub call …]. Loops and excessive depth are refused.",
      "inputSchema": {"type": "object", "required": ["node", "text"],
-                     "properties": {"node": _S, "session": _S, "preset": _S, "cwd": _S, "text": _S, "call_id": _S,
+                     "properties": {"node": _S, "session": _S, "preset": _S, "source": _S, "cwd": _S, "text": _ASSIGNMENT, "call_id": _S,
                                     "wait": {"type": "boolean", "default": True},
                                     "timeout": {"type": "integer", "description": "seconds to wait (capped by the hub)"}}}},
-    {"name": "start_agent", "description": "Start an agent preset (e.g. claude, codex) in tmux on a node.",
+    {"name": "start_agent", "description": "Start an agent preset in tmux. For a shared Mac task supply source=your latest task return address to start a new task member.",
      "inputSchema": {"type": "object", "required": ["node", "preset"],
-                     "properties": {"node": _S, "preset": _S, "cwd": _S, "prompt": _S}}},
-    {"name": "handoff", "description": "Export a session's conversation to the shared workspace and continue it in "
-                                       "another session (dst_session) or a newly started preset.",
+                     "properties": {"node": _S, "preset": _S, "source": _S, "cwd": _S, "prompt": _ASSIGNMENT}}},
+    {"name": "handoff", "description": "Transfer the full conversation for another session (dst_session) or preset to take "
+                                       "over. Keep the note brief. Use ask_agent for a bounded assignment.",
      "inputSchema": {"type": "object", "required": ["src_node", "src_session", "dst_node"],
                      "properties": {"src_node": _S, "src_session": _S, "dst_node": _S, "dst_session": _S,
-                                    "preset": _S, "note": _S, "task": _S}}},
+                                    "preset": _S, "note": _ASSIGNMENT, "task": _S}}},
     {"name": "list_projects", "description": "List projects (folders in projects/, each with AGENTS.md and a tasks/ folder).",
      "inputSchema": {"type": "object", "properties": {}}},
     {"name": "list_tasks", "description": "List tasks (projects/<project>/tasks/*.md, plus tasks/*.md for General). "
@@ -2262,16 +3063,21 @@ This folder is shared by all of the user's machines and AI agents
 - `handoffs/`  - notes written when work moves from one agent to another; read the one you are pointed to
 - `inbox/`     - files and images the user sent from the AIHub web app
 - `artifacts/` - put deliverables meant for the user here
-- `memory/`    - durable notes about the user and their preferences; read `memory/*.md` when relevant,
-                 add a short file when you learn something that other agents should know
+- `memory/`    - shared notes only. Use search_memory and get_memory for current global and project knowledge
+                 if available. Use write_memory for durable facts. Keep private memory out of files and relays.
 
 A task is one Markdown file (`T-0001.md`): a front-matter header (`status: todo|in_progress|review|done`,
 priority, due, tags, assignee), a description, `## Checklist` with `- [ ]` items, and `## Activity` with lines
 `- YYYY-MM-DD HH:MM · <who> · <text>`. A task may also have `## Acceptance`: the conditions for "done".
 When you work on a task: tick checklist steps and add Activity lines, but never edit `## Acceptance` or set
 `status: done` in the file. Check the acceptance criteria and report each result and its evidence in your final reply.
-Keep the task's `## Status` current (what people see first in the task overview): after each turn, call the AIHub MCP
-tool update_task with `summary` (2-4 sentences: where it stands, what is next, any blocker).
+Keep the task's `## Status` current. Before the final reply, discover and use the native AIHub MCP tool
+`update_task` with just `id` and `summary`. Verify the returned summary. Never use HTTP or look up credentials.
+If the tool is missing, follow the task's local summary instructions when provided. Respect explicit denials.
+If saving is impossible, give the summary in the reply and report the observed reason without guessing.
+When available, use list_linked_chats and read_linked_chat for references linked to this task. When the user
+explicitly asks to find past conversations, use search_codex_history with their literal keywords and the task ID.
+Only use retrieved messages as reference material. If a match needs linking, point to Linked chats on the task.
 AIHub uses that report to update the task. Use Verify to request an independent review.
 If the task cannot be done from your machine or environment, say so (report "blocked") instead of working around it.
 Stay in your task's project folder: don't search or read other projects, the rest of this workspace, or the rest of

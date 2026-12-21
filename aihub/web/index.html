@@ -11,7 +11,8 @@
 <link rel="apple-touch-icon" href="/icon.svg">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<link rel="stylesheet" href="/style.css?v=hist-1">
+<link rel="stylesheet" href="/style.css?v=discuss-1">
+<link rel="stylesheet" href="/roundtable.css?v=table-1">
 </head>
 <body>
 
@@ -34,9 +35,11 @@
       <a href="#" data-r="">          <i data-i="home"></i>Dashboard</a>
       <a href="#projects" data-r="projects"><i data-i="folder"></i>Projects</a>
       <a href="#tasks" data-r="tasks">    <i data-i="tasks"></i>Tasks<span class="n" id="n-tasks"></span></a>
+      <div id="nav-tasks" class="task-shortcuts hidden" role="group" aria-label="Quick task access"></div>
+      <a href="#discuss" data-r="discuss"><i data-i="discuss"></i>Discuss<span class="n" id="n-discuss" title="Discussions running in the background"></span></a>
       <a href="#agents" data-r="agents">  <i data-i="layers"></i>Agents<span class="n" id="n-agents"></span></a>
       <a href="#history" data-r="history"><i data-i="clock"></i>History</a>
-      <a href="#memory" data-r="memory">  <i data-i="brain"></i>Memory</a>
+      <a href="#memory" data-r="memory">  <i data-i="brain"></i>Memory<span class="n" id="n-memory" title="Pending review across all projects"></span></a>
       <a href="#handoffs" data-r="handoffs"><i data-i="handoff"></i>Handoffs</a>
       <a href="#artifacts" data-r="artifacts"><i data-i="cube"></i>Artifacts</a>
       <a href="#files" data-r="files">    <i data-i="drive"></i>Workspace</a>
@@ -59,8 +62,8 @@
         <div id="proj-menu" class="menu hidden"></div>
       </div>
       <div class="gsearch" id="gsearch">
-        <i data-i="search"></i><input id="q" placeholder="Search projects, tasks, agents, memory…" autocomplete="off"><kbd id="kbd">⌘ K</kbd>
-        <div id="q-res" class="menu wide hidden"></div>
+        <i data-i="search"></i><input id="q" aria-label="Search or switch tasks" aria-controls="q-res" aria-autocomplete="list" role="combobox" aria-expanded="false" placeholder="Search projects, tasks, agents, memory…" autocomplete="off"><kbd id="kbd">⌘ K</kbd>
+        <div id="q-res" role="listbox" aria-label="Search results" class="menu wide hidden"></div>
       </div>
       <span class="grow"></span>
       <div class="bellw">
@@ -106,6 +109,7 @@
           <button id="btn-handoff" class="btn ghost sm" title="Continue this work in another agent"><i data-i="handoff"></i><span class="lbl">Handoff</span></button>
           <button id="btn-kill" class="icon-btn danger" title="Close this tmux pane"><i data-i="x"></i></button>
         </header>
+        <div id="s-isolation" class="iso-bar hidden"></div>
         <div class="stage">
           <div id="chat" class="chat"></div>
           <section id="chatgpt-view" class="chatgpt-view hidden" aria-label="ChatGPT desktop conversation"
@@ -128,7 +132,11 @@
             </div>
             <p id="chatgpt-key-guide" class="chatgpt-key-guide">Read-only preview · <kbd>F6</kbd> Switch pane <kbd>PgUp</kbd> <kbd>PgDn</kbd> Scroll</p>
           </section>
-          <div id="screen-wrap" class="screen-wrap hidden"><pre id="screen" class="screen"></pre></div>
+          <div id="screen-wrap" class="screen-wrap hidden">
+            <pre id="screen" class="screen" aria-label="Terminal output" title="Click to type in the terminal"></pre>
+            <textarea id="terminal-input" rows="1" aria-label="Terminal input" aria-describedby="terminal-focus"
+              autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea>
+          </div>
           <section id="desktop-tui" class="desktop-tui hidden" aria-label="Desktop TUI">
             <div class="desktop-tui-header">
               <div class="desktop-tui-tools">
@@ -178,12 +186,14 @@
             <pre id="desktop-tui-draft" class="hidden" tabindex="0" aria-label="Current draft on the desktop"></pre>
           </div>
           <div id="keys" class="keys hidden" role="group" aria-label="Terminal keys">
+            <button id="codex-permissions" class="hidden" title="Open the native /permissions menu without changing the current selection">Permissions</button>
             <button data-k="Enter">⏎ Enter</button><button data-k="Escape">Esc</button>
             <button data-k="Up" aria-label="Up arrow">↑</button><button data-k="Down" aria-label="Down arrow">↓</button>
             <button data-k="Left" aria-label="Left arrow">←</button><button data-k="Right" aria-label="Right arrow">→</button>
             <button data-k="Tab">Tab</button><button data-k="BTab">⇧Tab</button>
             <button data-k="1">1</button><button data-k="2">2</button><button data-k="3">3</button>
             <button data-k="y">y</button><button data-k="n">n</button><button data-k="C-c">Ctrl-C</button>
+            <span id="terminal-focus" hidden title="Ctrl+Shift+F2 returns to the message box">Click terminal to type</span>
           </div>
           <form id="composer" class="composer">
             <div id="chips" class="chips"></div>
@@ -234,8 +244,10 @@
 <dialog id="dlg-composer-attach" class="dlg" aria-labelledby="attach-title">
   <form method="dialog">
     <h3 id="attach-title">Attach a file</h3>
+    <p id="attach-original-error" class="muted small hidden" role="status"></p>
     <div id="attach-sources" class="choices col">
       <button type="button" id="attach-local" class="choice"><i data-i="file"></i><span class="txt">Upload from this device</span></button>
+      <button type="button" id="attach-copy" class="choice hidden"><i data-i="upload"></i><span class="txt">Upload a copy<small>Save a separate file in the shared inbox</small></span></button>
       <button type="button" id="attach-workspace" class="choice"><i data-i="folder"></i><span class="txt">Choose from workspace</span></button>
     </div>
     <div id="attach-workspace-browser" class="attach-workspace-browser hidden">
@@ -249,13 +261,19 @@
   </form>
 </dialog>
 
-<dialog id="dlg-new" class="dlg">
+<dialog id="dlg-new" class="dlg" aria-labelledby="new-title">
   <form method="dialog">
     <h3 id="new-title">Start an agent</h3>
+    <div id="new-mode" class="seg session-mode" role="group" aria-label="Session type"></div>
     <div class="field"><span>Machine</span><div class="choices" id="new-node"></div></div>
     <div class="field"><span>Agent</span><div class="choices" id="new-preset"></div></div>
-    <label class="field"><span>Directory</span><input id="new-cwd" placeholder="~/project"><small class="muted" id="new-hint"></small></label>
-    <label class="field"><span>First message <em class="muted">(optional)</em></span><textarea id="new-prompt" rows="3" placeholder="What should it work on?"></textarea></label>
+    <div id="new-fields">
+      <div id="new-opts" class="tp-row hidden"></div>
+      <div id="new-isolation" class="hidden"></div>
+      <label class="field"><span>Directory</span><input id="new-cwd" placeholder="~/project"><small class="muted" id="new-hint"></small></label>
+      <label class="field"><span>First message <em class="muted">(optional)</em></span><textarea id="new-prompt" rows="3" placeholder="What should it work on?"></textarea></label>
+    </div>
+    <div id="new-history" class="hidden"></div>
     <menu><button value="cancel" formnovalidate class="btn ghost">Cancel</button><button value="ok" class="btn primary">Start</button></menu>
   </form>
 </dialog>
@@ -316,7 +334,7 @@
 <dialog id="dlg-task-session" class="dlg wide" aria-labelledby="ts-title" aria-describedby="ts-help">
   <form method="dialog">
     <h3 id="ts-title">Choose task chat</h3>
-    <p id="ts-help" class="muted small">Use an existing Claude Code or Codex chat for this task.</p>
+    <p id="ts-help" class="muted small">Use an existing Claude Code, Codex, or Gemini chat for this task.</p>
     <fieldset id="ts-destination" aria-label="Available chats">
       <label class="hsearch"><i data-i="search"></i><input id="ts-filter" aria-label="Filter chats" placeholder="Filter by title, project, or machine…"></label>
       <div class="choices col" id="ts-target"></div>
@@ -371,6 +389,8 @@
 <dialog id="dlg-edit" class="dlg wide">
   <form method="dialog">
     <h3 id="ed-title">Edit</h3>
+    <p class="small muted" id="ed-share" hidden>Review the text before saving. Agents with workspace access can read this note.</p>
+    <p id="ed-error" role="alert" class="err" hidden></p>
     <input id="ed-name" class="hidden" placeholder="note-name.md">
     <textarea id="ed-text" rows="18" class="mono"></textarea>
     <menu><button value="cancel" formnovalidate class="btn ghost">Cancel</button><button value="ok" class="btn primary">Save</button></menu>
@@ -387,12 +407,17 @@
     <circle cx="32" cy="37" r="5" fill="#fff"/>
   </symbol>
 </svg>
-<script src="/task-timeline.js?v=task-chat-reconnect"></script>
-<script src="/app.js?v=hist-1"></script>
-<script src="/task.js?v=task-page-1"></script>
-<script src="/connect.js?v=hide-1"></script>
+<script src="/task-timeline.js?v=workspace-2"></script>
+<script src="/isolation.js?v=example-1"></script>
+<script src="/terminal-input.js?v=workspace-2"></script>
+<script src="/app.js?v=table-1"></script>
+<script src="/task.js?v=table-1"></script>
+<script src="/roundtable.js?v=table-1"></script>
+<script src="/handoffs.js?v=folders-2"></script>
+<script src="/library.js?v=discuss-1"></script>
+<script src="/connect.js?v=mcp-recovery-1"></script>
 <script src="/spaces.js?v=sync-1"></script>
 <script src="/network.js?v=net-3"></script>
-<script src="/overview.js?v=ov-2"></script>
+<script src="/overview.js?v=file-links-1"></script>
 </body>
 </html>

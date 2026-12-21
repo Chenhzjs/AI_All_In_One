@@ -12,6 +12,16 @@ from urllib.parse import urlsplit
 from .tasks import Store, create_project, now
 
 PROJECT = "aihub-setup"
+SETUP_GUIDE = """Connect machines, nodes, agents and shared workspaces to AIHub.
+
+The hub checks this project's setup tasks automatically. Leave their acceptance criteria and status to the hub.
+When setting up task integration, verify each selected CLI can sign in, then connect AIHub in Setup → Configure.
+On the single-Mac service use Codex and Gemini (Antigravity, agy). Check both MCP tool counts and inspect
+the running client's MCP status. Confirm update_task, task_brief, list_linked_chats, read_linked_chat and
+search_codex_history are available. A setup probe checks the configuration, not existing CLI processes.
+Only terminals known to need the new configuration offer Reload MCP. If offered, save drafts and wait until idle.
+Use a disposable task to test writes. Never expose credentials or copy
+history into the setup report. If a check fails, identify the client and failed step before reporting readiness."""
 DEFAULT_SPACE = "default"
 PLATFORMS = {"windows", "wsl", "linux", "macos", "other"}
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
@@ -96,7 +106,7 @@ class SetupRegistry:
 
     def _ensure_project(self) -> None:
         if not self.project.is_dir():
-            create_project(self.root, "AIHub Setup", "Connect machines, nodes, Agents and shared workspaces to AIHub.")
+            create_project(self.root, "AIHub Setup", SETUP_GUIDE)
 
     def _spaces(self, state: dict) -> dict:
         default = {
@@ -185,15 +195,17 @@ class SetupRegistry:
         return changed
 
     def agent_defaults(self, node: str) -> dict:
-        """{preset: {model, effort}} used when a task starts an agent without choosing them."""
+        """Per-preset model, effort and optional Fast overrides for new sessions."""
         return dict(self._load()["nodes"].get(node, {}).get("agent_defaults") or {})
 
-    def set_agent_defaults(self, node: str, preset: str, model: str, effort: str) -> dict:
+    def set_agent_defaults(self, node: str, preset: str, model: str, effort: str, fast: bool | None = None) -> dict:
         state = self._load()
         entry = _lookup(state["nodes"], node, "node")
         defaults = entry.setdefault("agent_defaults", {})
-        if model or effort:
+        if model or effort or fast is not None:
             defaults[preset] = {"model": model, "effort": effort}
+            if fast is not None:
+                defaults[preset]["fast"] = fast
         else:
             defaults.pop(preset, None)
         self._save(state)
@@ -384,6 +396,10 @@ class SetupRegistry:
                      "tmux": hello.get("tmux") is True,
                      "presets": self._profiles(hello.get("presets")), "gui": self._profiles(hello.get("gui"))})
         self._observe_agents(node, baseline)
+        if node.get("task_id") and isinstance(hello.get("mcp_tools"), dict) and not baseline:
+            for agent in ("codex", "agy"):
+                action = self._add_check if agent in node["presets"] else self._drop_check
+                action(node["task_id"], f"hub: node {name} mcp {agent}")
         node["registered"] = True
         if before["nodes"].get(name) != node:
             self._clear_checks(state, {name})

@@ -33,6 +33,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import time
 from pathlib import Path
 
@@ -40,10 +41,10 @@ STATUSES = ["todo", "in_progress", "review", "done"]
 PRIORITIES = ["low", "medium", "high"]
 FIELDS = ["id", "title", "status", "project", "priority", "due", "tags", "assignee", "assignee_node",
           "assignee_session", "assignee_conversation", "assignee_title", "result", "result_note", "review_feedback",
-          "human_action", "task_chats", "task_chat_labels", "context_sharing", "verified", "acceptance_source", "setup_key",
+          "human_action", "task_chats", "task_chat_labels", "task_chat_roles", "context_sharing", "verified", "acceptance_source", "setup_key",
           "summary_by", "summary_at", "created", "updated"]
 _JSON_FIELDS = {"assignee_title": str, "result_note": str, "review_feedback": str, "human_action": dict,
-                "task_chats": list, "task_chat_labels": dict}
+                "task_chats": list, "task_chat_labels": dict, "task_chat_roles": dict}
 _UNCHANGED = object()
 RESULTS = ["", "done", "blocked", "failed"]
 ACCEPTANCE_SOURCES = ("", "self", "independent")
@@ -145,8 +146,9 @@ def parse(text: str) -> dict:
         t["human_action"] = {}
     if not isinstance(t["task_chats"], list):
         t["task_chats"] = []
-    if not isinstance(t["task_chat_labels"], dict):
-        t["task_chat_labels"] = {}
+    for field in ("task_chat_labels", "task_chat_roles"):
+        if not isinstance(t[field], dict):
+            t[field] = {}
     t["checklist"], t["activity"] = checklist, activity
     return t
 
@@ -256,7 +258,7 @@ class Store:
         return self.save(t)
 
     def update(self, tid: str, data: dict, *, human_action=_UNCHANGED, task_chats=_UNCHANGED, task_chat_labels=_UNCHANGED,
-               clear_conversation: bool = False) -> dict:
+               task_chat_roles=_UNCHANGED, clear_conversation: bool = False) -> dict:
         old = self.locate(tid)
         t = self._load(old)
         before, before_proj = t.get("status"), t.get("project", "")
@@ -270,11 +272,17 @@ class Store:
             t["task_chats"] = task_chats or []
         if task_chat_labels is not _UNCHANGED:
             t["task_chat_labels"] = task_chat_labels or {}
+        if task_chat_roles is not _UNCHANGED:
+            t["task_chat_roles"] = task_chat_roles or {}
         if data.get("comment"):
             t["activity"].append({"ts": now(), "kind": "comment", "text": str(data["comment"]).replace("\n", " ")})
         if "status" in data and data["status"] != before:
             t["activity"].append({"ts": now(), "kind": "event", "text": f"Status: {label(before)} → {label(t['status'])}"})
         if t.get("project", "") != before_proj:
+            # An address issued before the move must not open the new project's memories.
+            for member in t.get("task_chats", []):
+                if isinstance(member, dict) and member.get("node") == "mac" and not member.get("isolation_id"):
+                    member["relay_link"] = secrets.token_hex(6)
             t["activity"].append({"ts": now(), "kind": "event",
                                   "text": f"Moved: {before_proj or 'General'} → {t.get('project') or 'General'}"})
         return self.save(t, old)

@@ -91,16 +91,6 @@ def _parse_desktop(record: dict) -> list[dict]:
             if message["role"] != "user" or not transcripts._codex_context_record(message["text"])]
 
 
-def _parse_tui(record: dict) -> list[dict]:
-    if record.get("type") != "response_item":
-        return []
-    messages = _parse_desktop(record)
-    if not messages:
-        return transcripts.parse_codex_record(record)
-    return [dict(message, text=transcripts._clip(message["text"])) for message in messages
-            if message["role"] != "user" or not message["text"].lstrip().startswith(transcripts._SKIP_USER_PREFIXES)]
-
-
 def _parser(stream, path: Path, agent: str):
     if agent == "claude":
         if not _identity(path, agent, path.stem):
@@ -112,8 +102,8 @@ def _parser(stream, path: Path, agent: str):
     if not isinstance(payload, dict) or not _identity(path, agent, payload.get("id")):
         raise ValueError("The source does not identify a saved Codex chat.")
     source, originator = payload.get("source"), payload.get("originator")
-    if source == "vscode" and originator == "codex-tui":
-        return _parse_tui
+    if transcripts._codex_tui_source(payload):
+        return transcripts._parse_codex_tui_record
     if (source == "cli" and originator in (None, "codex_cli_rs")) or (
         source is None and originator == "codex_cli_rs"
     ):

@@ -92,6 +92,8 @@ class ReplyDetection(unittest.TestCase):
         r = Calls._reply_after({"state": "attention", "messages": None, "screen": "Trust this folder?"}, "x")
         self.assertEqual(r["status"], "needs_input")
         self.assertTrue(r["waiting_on_prompt"])
+        empty = Calls._reply_after({"state": "attention", "messages": [], "screen": "Trust this folder?"}, "x")
+        self.assertEqual(empty, r)
 
 
 class ChatSearch(unittest.TestCase):

@@ -15,6 +15,10 @@ const state = {
 
 /* ---------- icons (24px, stroke) ---------- */
 const P = {
+  discuss: "M9 4a3 3 0 1 0 6 0 3 3 0 0 0-6 0M2 17a3 3 0 1 0 6 0 3 3 0 0 0-6 0M16 17a3 3 0 1 0 6 0 3 3 0 0 0-6 0M3 12a9 9 0 0 1 4-7.5M17 4.5a9 9 0 0 1 4 7.5M9 20.5a9 9 0 0 0 6 0",
+  crown: "M3 6l5 4 4-7 4 7 5-4-2 11H5L3 6M6 21h12",
+  pause: "M8 5v14M16 5v14",
+  shield: "M12 2l8 3v6c0 5.5-4.2 9-8 11-3.8-2-8-5.5-8-11V5zM8.5 11.5L11 14l4.5-5",
   more: '<circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/>',
   plus: "M12 5v14M5 12h14", search: "M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14zM20 20l-4-4",
   home: "M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z",
@@ -35,6 +39,12 @@ const P = {
   send: "M12 19V5M5.5 11.5 12 5l6.5 6.5", send2: "M4 12 20 4l-4 16-4-7zM12 13l8-9",
   upload: "M12 15V4M7 9l5-5 5 5M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3", download: "M12 4v11M7 10l5 5 5-5M4 20h16",
   file: "M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5",
+  codeFile: "M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5M10.5 12l-2 2 2 2m3-4 2 2-2 2",
+  textFile: "M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5M9 12h6m-6 4h4",
+  patchFile: "M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5M9.5 14h5M12 11.5v5",
+  zipFolder: "M2 18.5V6a2 2 0 0 1 2-2h5l2 2h9a2 2 0 0 1 2 2v10.5z",
+  zipFront: "M1 10a2 2 0 0 1 2-2h18a2 2 0 0 1 2 2l-1 9a2 2 0 0 1-2 1.7H4A2 2 0 0 1 2 19z",
+  zipTeeth: "M15 8.4h1m0 1.5h1m-2 1.5h1m0 1.5h1m-2 1.6h2l.5 2.5a.7.7 0 0 1-.7.85h-1.6a.7.7 0 0 1-.7-.85z",
   image: "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM8.5 10a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3zM21 15l-5-5L5 21",
   tool: "M14.7 6.3a4 4 0 0 0-5.4 5.4L3.5 17.5a1.8 1.8 0 0 0 2.5 2.5l5.8-5.8a4 4 0 0 0 5.4-5.4l-2.6 2.6-2.3-.4-.4-2.3z",
   server: "M5 4h14a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM5 13h14a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2zM7 7.5h.01M7 16.5h.01",
@@ -66,13 +76,41 @@ const fmtSize = (n) => n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed
 const fsUrl = (rel) => "/fs/" + rel.split("/").map(encodeURIComponent).join("/");
 const sessHash = (n, id, task = "", participant = "") => `#s/${encodeURIComponent(n)}/${encodeURIComponent(id)}${task ? "?task=" + encodeURIComponent(task) : ""}${task && participant ? "&participant=" + encodeURIComponent(participant) : ""}`;
 const taskDetailHash = (id) => `#tasks?task=${encodeURIComponent(id)}`;
+const taskPageHash = (id) => `#t/${encodeURIComponent(id)}`;
 const taskMemberMatches = (member, session) => member && member.node === session?.node && member.session === session?.id;
+// A pane can change on resume. Only the hub can attest that two panes belong to the same conversation.
+// Keep taskMemberMatches strict for reads, input and sends.
+const taskMemberContinues = (member, node, id) => member.node === node && (member.session === id
+  || (member.kind === "tmux" && Array.isArray(member.previous_sessions) && member.previous_sessions.includes(id)));
+// During a restart the old pane may already be gone while the hub still holds its send lock.
+const pendingTaskRestart = member => member?.state === "changed" && member.delivery?.state === "pending";
+const taskMemberHasHistory = member => member?.history_available === true &&
+  (TASK_TIMELINE_UNAVAILABLE.has(member.state) || member.state === "starting");
+const taskMemberHistoryOnly = member => taskMemberHasHistory(member) && !pendingTaskRestart(member);
+function resolveTaskMember(members, node, id, participant) {
+  const matches = members?.filter(m => (!participant || m.id === participant) && taskMemberContinues(m, node, id));
+  const member = matches?.length === 1 && matches[0];
+  return member && (member.state !== "changed" || pendingTaskRestart(member) || taskMemberHasHistory(member)) ? member : null;
+}
+function selectSessionMember(task, member) {
+  state.sessionTaskMemberId = member.id;
+  state.sessionTaskExplicitMember = true;
+  const hash = sessHash(member.node, member.session, task, member.id);
+  if (location.hash !== hash) {
+    history.replaceState(history.state, "", hash);
+    state.route = `s/${member.node}/${member.session}`;
+    if (state.taskTimeline) state.taskTimeline.hash = hash;
+  }
+}
+function returnToTask(id, error) {
+  toast(error || "This chat link has changed. Choose a chat from the task.", true);
+  location.replace(taskPageHash(id));
+}
 const sessionTaskMember = (session = state.cur) => state.sessionTaskMemberId && taskGroups.get(state.sessionTaskId)?.participants
   ?.find((member) => member.id === state.sessionTaskMemberId && taskMemberMatches(member, session));
 const sessionTask = (session = state.cur) => state.tasks.find((t) => t.id === state.sessionTaskId
   && (state.taskTimeline?.taskId === t.id || (state.sessionTaskExplicitMember ? sessionTaskMember(session)
     : t.assignee_node === session?.node && t.assignee_session === session?.id)));
-const taskRecipientKey = (taskId, hash = location.hash) => "aihub.task-recipient:" + JSON.stringify([taskId, hash]);
 const namedTaskChat = (session = state.cur) => {
   const task = !state.sessionTaskMemberId && session?.kind === "tmux" && sessionTask(session);
   return task?.assignee_conversation ? task : null;
@@ -102,10 +140,20 @@ const fmtDue = (d) => { if (!d) return ""; const t = new Date(d + "T00:00"); ret
 
 const AGENTS = {
   claude: { label: "Claude Code", c: "#d97757", i: "claude" }, codex: { label: "Codex", c: "#3b5bdb", i: "codex" },
+  agy: { label: "Gemini", c: "#4285f4", i: "gemini" },
   gemini: { label: "Gemini CLI", c: "#4285f4", i: "gemini" }, aider: { label: "Aider", c: "#14b8a6", i: "terminal" },
   opencode: { label: "opencode", c: "#f59e0b", i: "terminal" }, "cursor-agent": { label: "Cursor Agent", c: "#6b7280", i: "terminal" },
   qwen: { label: "Qwen Code", c: "#7c3aed", i: "terminal" }, amp: { label: "Amp", c: "#ef4444", i: "terminal" },
 };
+const CLI_CHATS = new Set(["claude", "codex", "agy"]);
+const capitalized = (part) => part.charAt(0).toUpperCase() + part.slice(1);
+function modelLabel(model, opts) {
+  const display = opts?.model_labels?.[model];
+  const label = typeof display === "string" && display ? display : model;
+  if (/^gemini-/.test(label)) return label.split("-").map(capitalized).join(" ");
+  return label.replace(/^gpt-([\d.]+)-([a-z]+)$/i, (_, version, name) => `GPT-${version} ${capitalized(name)}`);
+}
+const effortLabel = (value) => value === "xhigh" ? "Extra high" : capitalized(value);
 function agentInfo(s) {
   const a = String((s && typeof s === "object" ? s.agent : s) || "");
   if (AGENTS[a]) return { ...AGENTS[a], sub: "Terminal" };
@@ -124,12 +172,40 @@ const osIcon = (os) => os === "macos" ? "laptop" : os === "windows" ? "windows" 
 const osName = (os) => ({ macos: "macOS", windows: "Windows", linux: "Linux" }[os] || os);
 const nodeOsName = (node) => node.os === "linux" && typeof node.windows_host_powershell === "string" && node.windows_host_powershell.trim()
   ? "WSL (Linux)" : osName(node.os);
-const STATE_LABEL = { busy: "Agent working", attention: "Needs input", idle: "Idle" };
+const STATE_LABEL = { starting: "Starting", busy: "Agent working", attention: "Needs input", idle: "Idle" };
 const STATUS = [["todo", "Todo"], ["in_progress", "In Progress"], ["review", "Review"], ["done", "Done"]];
 const stLabel = (s) => (STATUS.find((x) => x[0] === s) || [s, s])[1];
 const PRANK = { high: 0, medium: 1, low: 2 };
 const agentsRunning = () => state.sessions.filter((s) => !s.error && s.is_agent);
 const sessState = (s) => state.states[s.node + "|" + s.id] || s.state || "idle";
+
+// Keep a stable pane number visible even for identical agents in the same project.
+function runningName(s) {
+  return [agentInfo(s).label, s.kind === "tmux" && s.id.replace(/^tmux:/, "")].filter(Boolean).join(" ");
+}
+function runningTasks(s) {
+  const ids = new Set(s.task_ids || []);
+  for (const t of state.tasks) if (t.assignee_node === s.node && t.assignee_session === s.id) ids.add(t.id);
+  // A new task's pane has a name before its first transcript can be linked.
+  const launch = /^(t-\d+)-.+-[a-f0-9]{4,}:\d+\.\d+$/i.exec(s.name || "");
+  if (s.kind === "tmux" && !ids.size && launch) ids.add(launch[1].toUpperCase());
+  return [...ids];
+}
+function runningTaskLabel(s) {
+  const ids = runningTasks(s);
+  if (ids.length !== 1) return ids.join(", ");
+  const task = state.tasks.find(t => t.id === ids[0]);
+  return [ids[0], task?.title].filter(Boolean).join(" · ");
+}
+function runningModel(s) {
+  return [s.model && modelLabel(s.model), s.effort && effortLabel(s.effort), s.fast_active && "Fast"].filter(Boolean).join(" ");
+}
+function runningFolder(s) {
+  const path = s.cwd || "";
+  const root = state.nodes.find(n => n.name === s.node)?.workspace?.replace(/[\\/]+$/, "");
+  return root && path.startsWith(root + "/") ? path.slice(root.length + 1) : path;
+}
+const waitingForChat = s => s.kind === "tmux" && CLI_CHATS.has(s.agent) && !s.transcript;
 
 /* ---------- api ---------- */
 async function api(path, opts = {}) {
@@ -146,6 +222,10 @@ async function api(path, opts = {}) {
     error.delivery = body?.delivery;
     throw error;
   }
+  if (body?.memory_status === "active") toast("Saved to Memory");
+  if (body?.memory_status === "pending") toast("Suggestion added to Memory for review");
+  if (body?.memory_status === "skipped") toast("Message sent. Memory wasn’t saved. Use a single short preference without sensitive details and check the project scope.", true);
+  if (body?.memory_status === "unavailable") toast("Message sent. Could not save memory.", true);
   return body;
 }
 const send = (method, path, data) => api(path, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(data) });
@@ -159,21 +239,87 @@ function toast(msg, bad = false) {
 }
 
 /* ---------- markdown ---------- */
-function inline(s) {
-  const codes = [];
-  s = esc(s).replace(/`([^`\n]+)`/g, (_, c) => `\u0000${codes.push(c) - 1}\u0000`);
-  s = s.replace(/\[([^\]\n]+)\]\(((?:https?:\/\/|\/)[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
-    .replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, '$1<a href="$2" target="_blank" rel="noopener">$2</a>')
+// Resolve local links from the message's own session, even in multi-agent timelines.
+function taskFileDir(task) {
+  return task?.project ? "projects/" + task.project : task ? "" : null;
+}
+function chatFileDir(session, task, node = session?.node) {
+  const root = state.nodes.find(n => n.name === node)?.workspace?.replace(/[\\/]+$/, "").replaceAll("\\", "/");
+  const cwd = session?.cwd?.replaceAll("\\", "/").replace(/\/+$/, "");
+  if (!root || !cwd) return taskFileDir(task);
+  return cwd === root ? "" : cwd.startsWith(root + "/") ? cwd.slice(root.length + 1) : null;
+}
+function fileLink(path, dir) {
+  if (!path || /[\u0000-\u001f\\]/.test(path) || path.startsWith("//")) return null;
+  const parts = path.match(/^([^?#]*)(?:\?[^#]*)?(?:#(.*))?$/);
+  if (!parts || !parts[1]) return null;
+  let dest, fragment;
+  try {
+    dest = decodeURIComponent(parts[1]);
+    fragment = decodeURIComponent(parts[2] || "");
+  } catch { return null; }
+  if (dest.startsWith("file:///")) dest = dest.slice(7);
+  if (/^[a-z][\w+.-]*:|^\/\/|[\u0000-\u001f\\]/i.test(dest)) return null;
+  if (dest.startsWith("/fs/")) {
+    dest = dest.slice(4); dir = "";
+  } else if (dest.startsWith("/")) {
+    const workspace = state.nodes.map(n => n.workspace?.replace(/\/+$/, "")).filter(Boolean)
+      .find(root => dest.startsWith(root + "/"));
+    if (!workspace) return null;
+    dest = dest.slice(workspace.length + 1); dir = "";
+  }
+  if (typeof dir !== "string") return null;
+  const stack = [];
+  for (const part of (dir + "/" + dest).split("/")) {
+    if (!part || part === ".") continue;
+    if (part === "..") { if (!stack.length) return null; stack.pop(); }
+    else stack.push(part);
+  }
+  if (!stack.length || stack.some(p => p.startsWith("."))) return null;
+  return filePreviewHash(stack.join("/"), fragment);
+}
+
+function inline(s, dir = null) {
+  // Format plain text only. Never run emphasis or URL matching over generated attributes.
+  const tokens = [];
+  const save = html => "\u0000" + (tokens.push(html) - 1) + "\u0000";
+  const restore = text => text.replace(/\u0000(\d+)\u0000/g, (_, i) => tokens[i]);
+  const style = text => esc(text)
     .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
     .replace(/(^|[^*\w])\*([^*\n]+)\*(?=[^*\w]|$)/g, "$1<em>$2</em>")
     .replace(/~~([^~\n]+)~~/g, "<del>$1</del>");
-  return s.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${codes[+i]}</code>`);
+  function anchor(target, label) {
+    if (/^https?:\/\//i.test(target)) {
+      let url;
+      try { url = new URL(target); } catch { return null; }
+      return '<a href="' + esc(url.href) + '" target="_blank" rel="noopener noreferrer">' + label + '</a>';
+    }
+    const url = fileLink(target, dir);
+    if (url) return '<a href="' + esc(url) + '" data-workspace-link>' + label + '</a>';
+    return null;
+  }
+  s = String(s).replaceAll("\u0000", "�").replace(/`([^`\n]+)`/g, (_, c) => save("<code>" + esc(c) + "</code>"));
+  s = s.replace(/\[([^\]\n]+)\]\((<[^>\n]+>|(?:[^()\n]|\([^()\n]*\))+)\)/g, (all, label, raw) => {
+    const target = raw.trim().replace(/\s+"[^"]*"$/, "").replace(/^<(.+)>$/, "$1");
+    if (target.includes("\u0000")) return all;
+    const link = anchor(target, restore(style(label)));
+    return link ? save(link) : save(restore(esc(all)));
+  });
+  s = s.replace(/(^|[\s(（：>。，、；！？])(https?:\/\/[^\s<>\u0000"。，、；！？）]+)/gi, (_, gap, raw) => {
+    let target = raw.replace(/[.,;!?]+$/, "");
+    const extra = (target.match(/\)/g) || []).length - (target.match(/\(/g) || []).length;
+    if (extra > 0) target = target.replace(/\)+$/, tail => tail.slice(extra));
+    const link = anchor(target, esc(target));
+    return link ? gap + save(link) + raw.slice(target.length) : _;
+  });
+  return restore(style(s));
 }
 const isTableSep = (l) => /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(l);
 const cells = (l) => l.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
 const LIST = /^\s*([-*+]|\d+[.)])\s+/;
 const HARD_LINE_BREAK = /(?:^|[^\\])(?:\\\\)*\\$/;
-function md(src) {
+function md(src, dir = null) {
+  const format = s => inline(s, dir);
   const L = String(src).replace(/\r/g, "").split("\n"), out = [];
   let i = 0;
   const blockStart = (l, n) => /^\s*```/.test(l) || /^#{1,6}\s/.test(l) || LIST.test(l) || /^\s*>/.test(l) || (l.includes("|") && n !== undefined && isTableSep(n));
@@ -184,13 +330,13 @@ function md(src) {
       while (i < L.length && !/^\s*```\s*$/.test(L[i])) buf.push(L[i++]);
       i++;
       out.push(`<div class="code"><div class="code-h"><span>${esc(m[1] || "code")}</span><button type="button" data-copy>Copy</button></div><pre><code>${esc(buf.join("\n"))}</code></pre></div>`);
-    } else if ((m = l.match(/^(#{1,6})\s+(.*)$/))) { const n = Math.min(m[1].length + 1, 4); out.push(`<h${n}>${inline(m[2])}</h${n}>`); i++; }
+    } else if ((m = l.match(/^(#{1,6})\s+(.*)$/))) { const n = Math.min(m[1].length + 1, 4); out.push(`<h${n}>${format(m[2])}</h${n}>`); i++; }
     else if (/^\s*([-*_])\s*\1\s*\1[\s\-*_]*$/.test(l)) { out.push("<hr>"); i++; }
-    else if (/^\s*>/.test(l)) { const buf = []; while (i < L.length && /^\s*>/.test(L[i])) buf.push(L[i++].replace(/^\s*>\s?/, "")); out.push(`<blockquote>${md(buf.join("\n"))}</blockquote>`); }
+    else if (/^\s*>/.test(l)) { const buf = []; while (i < L.length && /^\s*>/.test(L[i])) buf.push(L[i++].replace(/^\s*>\s?/, "")); out.push(`<blockquote>${md(buf.join("\n"), dir)}</blockquote>`); }
     else if (l.includes("|") && i + 1 < L.length && isTableSep(L[i + 1])) {
       const head = cells(l); i += 2; const rows = [];
       while (i < L.length && L[i].includes("|") && L[i].trim()) rows.push(cells(L[i++]));
-      out.push(`<table><thead><tr>${head.map((c) => `<th>${inline(c)}</th>`).join("")}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((c) => `<td>${inline(c)}</td>`).join("")}</tr>`).join("")}</tbody></table>`);
+      out.push(`<table><thead><tr>${head.map((c) => `<th>${format(c)}</th>`).join("")}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((c) => `<td>${format(c)}</td>`).join("")}</tr>`).join("")}</tbody></table>`);
     } else if (LIST.test(l)) {
       const ordered = /^\s*\d/.test(l), items = [];
       while (i < L.length && (LIST.test(L[i]) || (/^\s{2,}\S/.test(L[i]) && items.length))) {
@@ -204,13 +350,13 @@ function md(src) {
         }
         i++;
       }
-      const t = ordered ? "ol" : "ul"; out.push(`<${t}>${items.map((lines) => `<li>${lines.map(inline).join("<br>")}</li>`).join("")}</${t}>`);
+      const t = ordered ? "ol" : "ul"; out.push(`<${t}>${items.map((lines) => `<li>${lines.map(format).join("<br>")}</li>`).join("")}</${t}>`);
     } else if (!l.trim()) i++;
     else {
       const buf = [];
       while (i < L.length && L[i].trim() && !blockStart(L[i], L[i + 1])) buf.push(L[i++]);
       if (!buf.length) buf.push(L[i++]);
-      const lines = buf.map((line, j) => inline(j + 1 < buf.length && HARD_LINE_BREAK.test(line) ? line.slice(0, -1) : line));
+      const lines = buf.map((line, j) => format(j + 1 < buf.length && HARD_LINE_BREAK.test(line) ? line.slice(0, -1) : line));
       out.push(`<p>${lines.join("<br>")}</p>`);
     }
   }
@@ -226,7 +372,7 @@ $("#login-form").onsubmit = async (e) => {
 };
 
 /* ---------- data ---------- */
-const ASYNC_PAGES = ["files", "memory", "artifacts", "history", "setup", "t"];  // pages that update themselves
+const ASYNC_PAGES = ["files", "memory", "artifacts", "handoffs", "history", "setup", "t", "discuss"];  // pages that update themselves
 async function refresh() {
   loadTranslationSettings();
   const [nodes, sessions, tasks, projects, handoffs, stats, mem] = await Promise.all([
@@ -239,8 +385,12 @@ async function refresh() {
     }
   }
   state.nodes = nodes.sort((a, b) => a.name.localeCompare(b.name));
+  for (const row of $$("dialog[open] .tp-row, .tp-member[open] .tp-row, dialog[open] .ac-defaults")) {
+    modelMenus.get(row)?.();
+  }
   state.desktopApps = state.nodes.some((n) => (n.gui || []).length);  // the hub hides them when desktop_apps is off
   state.sessions = sessions; state.tasks = tasks; state.projects = projects; state.handoffs = handoffs; state.stats = stats;
+  if (typeof pruneTaskDrafts === "function") pruneTaskDrafts(tasks);
   state.taskTimeline?.history.setConnections(state.nodes);
   if (state.cur?.kind === "gui") {
     const current = sessions.find((s) => sameS(s, state.cur));
@@ -259,7 +409,7 @@ async function refresh() {
   if (state.project && state.project !== GENERAL && !projects.some((p) => p.slug === state.project)) { state.project = ""; LS.set("aihub.project", ""); }
   renderChrome();
   if (state.cur && state.route.startsWith("s/")) {
-    if ((!state.taskTimeline || !sessionTask()) && taskChatChanged()) location.hash = taskDetailHash(state.sessionTaskId);
+    if ((!state.taskTimeline || !sessionTask()) && taskChatChanged()) returnToTask(state.sessionTaskId);
     else renderMeta(state.read);
   }
   const ae = document.activeElement;
@@ -270,7 +420,7 @@ async function refresh() {
     if (state.panel === "task" && !state.editingDesc) renderTaskPanel();
     if (state.panel === "overview" && state.taskId) openOverview(state.taskId);  // live: status, agents, progress
   }
-  if (taskGroupCurrent(state.taskId)) loadTaskGroup(state.taskId);
+  if (taskGroupCurrent(state.taskId) && $("#t-quick").open) loadTaskGroup(state.taskId);
   if (state.cur && sessionTask()) loadTaskGroup(state.sessionTaskId);
 }
 /* Live pages (design rule): what is on screen follows the hub without a manual reload. Every change on the hub
@@ -278,8 +428,9 @@ async function refresh() {
  * Pages with their own data loading register a redraw here; others are redrawn by refresh(). A redraw never runs
  * while the user types or has a dialog open (refresh() and liveBusy() check that). */
 const LIVE_PAGES = {
+  discuss: () => state.roundtable?.refresh(),
   setup: () => { const page = $("#setup-page"); if (page) loadMachineSetup(page); },
-  files: () => renderView(true), memory: () => renderView(true), artifacts: () => renderView(true),
+  handoffs: () => renderView(true), files: () => renderView(true), memory: () => renderView(true), artifacts: () => renderView(true),
   t: () => { if (typeof renderTaskHeader === "function" && $("#tp")) { renderTaskHeader(); pollTaskPage(); } },
 };
 let liveRev = -1, liveTimer = 0, liveRedrawing = false, liveOwed = false;
@@ -327,14 +478,61 @@ function groups(tasks) {  // [{slug, title, tasks}] in project order, General la
 const collapsed = new Set(JSON.parse(LS.get("aihub.collapsed", "[]") || "[]"));
 
 /* ---------- chrome: nav, project picker, bell, search ---------- */
+// Keep only IDs in local storage. The task list remains the source of titles, status and membership.
+const recentTaskIds = (() => {
+  try {
+    const ids = JSON.parse(LS.get("aihub.recentTasks", "[]"));
+    return Array.isArray(ids) ? ids.filter(id => typeof id === "string").slice(0, 12) : [];
+  } catch { return []; }
+})();
+function rememberTask(id) {
+  if (recentTaskIds[0] === id || !state.tasks.some(t => t.id === id)) return;
+  const index = recentTaskIds.indexOf(id);
+  if (index >= 0) recentTaskIds.splice(index, 1);
+  recentTaskIds.unshift(id);
+  recentTaskIds.splice(12);
+  LS.set("aihub.recentTasks", JSON.stringify(recentTaskIds));
+}
+function quickTasks() {
+  const remaining = new Map(state.tasks.map(t => [t.id, t]));
+  const recent = [];
+  for (const id of recentTaskIds) {
+    if (remaining.has(id)) recent.push(remaining.get(id));
+    remaining.delete(id);
+  }
+  const rest = [...remaining.values()];
+  return [...recent, ...rest.filter(t => t.status !== "done"), ...rest.filter(t => t.status === "done")];
+}
+function renderTaskShortcuts(route) {
+  const side = $("#nav-tasks"), strip = $("#tp-switch");
+  const show = (route === "t" || route === "tasks") && state.tasks.length > 0;
+  side.classList.toggle("hidden", !show);
+  if (!show) return;
+  const current = route === "t" ? state.route.slice(2) : "";
+  const link = t => {
+    const label = esc([t.id, t.title, projTitle(t.project), stLabel(t.status)].join(" · "));
+    return `<a href="${taskPageHash(t.id)}" title="${label}" aria-label="${label}"${current === t.id ? ' aria-current="page"' : ""}>
+      <span class="task-dot ${esc(t.status)}"></span><span class="shortcut-title">${esc(t.title)}</span><small>${esc(t.id)}</small></a>`;
+  };
+  const tasks = quickTasks();
+  for (const box of [side, strip]) {
+    if (!box) continue;
+    const list = box === side ? tasks : tasks.filter(t => t.id !== current);
+    const html = list.slice(0, box === side ? 5 : 8).map(link).join("");
+    if (box._links !== html) { box.innerHTML = html; box._links = html; }
+  }
+}
 function renderChrome() {
   const r = state.route.split("/")[0];
   $$("#nav a[data-r]").forEach((a) => a.classList.toggle("on", a.dataset.r === (r === "t" ? "tasks" : r)));
+  renderTaskShortcuts(r);
+  $("#n-discuss").textContent = state.tasks.filter(t => t.discussion_active).length || "";
+  $("#n-memory").textContent = state.stats.find(f => f.name === "memory")?.pending || "";
   $("#n-tasks").textContent = projTasks().filter((t) => t.status !== "done").length || "";
   const ag = agentsRunning();
   $("#n-agents").textContent = ag.length || "";
   $("#nav-running").innerHTML = ag.slice().sort((a, b) => (b.activity || 0) - (a.activity || 0)).slice(0, 8).map((s) =>
-    `<a href="${sessHash(s.node, s.id)}" class="${sameS(state.cur, s) && r === "s" ? "on" : ""}">${avatar(s, "xs")}<span class="nm">${esc(agentInfo(s).label)} <span class="muted">· ${esc(s.node)}</span></span><span class="sd ${sessState(s)}"></span></a>`).join("")
+    `<a href="${sessHash(s.node, s.id)}" title="${esc([runningTaskLabel(s), s.node, s.name].filter(Boolean).join(" · "))}" class="${sameS(state.cur, s) && r === "s" ? "on" : ""}">${avatar(s, "xs")}<span class="nm">${esc(runningName(s))} <span class="muted">· ${esc(runningTasks(s)[0] || s.node)}</span></span><span class="sd ${sessState(s)}"></span></a>`).join("")
     || `<div class="empty">No open sessions</div>`;
   const onTasks = r === "tasks";
   const gen = state.tasks.filter((t) => !t.project);
@@ -348,7 +546,13 @@ function renderChrome() {
 }
 $("#nav-projects").addEventListener("click", (e) => { const a = e.target.closest("[data-setproj]"); if (a) { state.project = a.dataset.setproj; LS.set("aihub.project", state.project); } });
 function setProject(slug) { state.project = slug; LS.set("aihub.project", slug); renderChrome(); renderView(); }
-function closeMenus(except) { for (const m of ["#proj-menu", "#bell-menu", "#q-res"]) if (m !== except) $(m).classList.add("hidden"); }
+function closeMenus(except) {
+  for (const m of ["#proj-menu", "#bell-menu", "#q-res"]) if (m !== except) $(m).classList.add("hidden");
+  if (except !== "#q-res") {
+    $("#q").setAttribute("aria-expanded", "false");
+    $("#q").removeAttribute("aria-activedescendant");
+  }
+}
 document.addEventListener("click", (e) => { if (!e.target.closest(".proj, .bellw, .gsearch")) closeMenus(); });
 $("#proj-btn").onclick = () => {
   const m = $("#proj-menu"); const wasOpen = !m.classList.contains("hidden"); closeMenus();
@@ -364,7 +568,7 @@ $("#bell").onclick = () => {
   const m = $("#bell-menu"); const wasOpen = !m.classList.contains("hidden"); closeMenus();
   if (wasOpen) return;
   const ag = agentsRunning(), att = ag.filter((s) => sessState(s) === "attention"), busy = ag.filter((s) => sessState(s) === "busy");
-  const row = (s) => `<div class="mi" data-go="${sessHash(s.node, s.id)}">${avatar(s, "sm")}<div class="txt"><div>${esc(agentInfo(s).label)} · ${esc(s.node)}</div><small>${esc(s.cwd || "Desktop app")}</small></div><span class="pill ${sessState(s)}">${STATE_LABEL[sessState(s)]}</span></div>`;
+  const row = (s) => `<div class="mi" data-go="${sessHash(s.node, s.id)}">${avatar(s, "sm")}<div class="txt"><div>${esc(runningName(s))} · ${esc(s.node)}</div><small>${esc(runningTaskLabel(s) || s.cwd || "Desktop app")}</small></div><span class="pill ${sessState(s)}">${STATE_LABEL[sessState(s)]}</span></div>`;
   m.innerHTML = (att.length ? `<div class="mh">Waiting for you</div>${att.map(row).join("")}` : `<div class="none">No agent is waiting for input.</div>`) +
     (busy.length ? `<div class="mh">Working</div>${busy.map(row).join("")}` : "");
   m.classList.remove("hidden");
@@ -375,12 +579,18 @@ $("#bell-menu").onclick = (e) => { const it = e.target.closest("[data-go]"); if 
 function searchResults(q) {
   q = q.toLowerCase(); const hit = (...xs) => xs.some((x) => String(x || "").toLowerCase().includes(q));
   const res = [];
-  for (const t of state.tasks.filter((t) => hit(t.title, t.id, t.tags.join(" "), t.description)).slice(0, 6))
-    res.push({ g: "Tasks", html: `${ic("tasks")}<div class="txt"><div>${esc(t.title)}</div><small>${esc(t.id)} · ${stLabel(t.status)}</small></div>`, go: () => { location.hash = "#t/" + encodeURIComponent(t.id); } });
+  for (const t of quickTasks()) {
+    if (!q && state.route === "t/" + t.id) continue;
+    if (q && !hit(t.title, t.id, t.project, projTitle(t.project), (t.tags || []).join(" "), t.description)) continue;
+    const label = [t.id, projTitle(t.project), stLabel(t.status)].join(" · ");
+    res.push({ g: q ? "Tasks" : "Switch task", html: `${ic("tasks")}<div class="txt"><div>${esc(t.title)}</div><small>${esc(label)}</small></div>`,
+      go: () => { location.hash = taskPageHash(t.id); } });
+  }
+  if (!q) return res;
   for (const p of state.projects.filter((p) => hit(p.title, p.slug, p.description)).slice(0, 4))
     res.push({ g: "Projects", html: `${ic("folder")}<div class="txt"><div>${esc(p.title)}</div><small>${esc(p.rel)}</small></div>`, go: () => { setProject(p.slug); location.hash = "tasks"; } });
-  for (const s of agentsRunning().filter((s) => hit(s.agent, agentInfo(s).label, s.cwd, s.node)).slice(0, 5))
-    res.push({ g: "Agents", html: `${avatar(s, "sm")}<div class="txt"><div>${esc(agentInfo(s).label)} · ${esc(s.node)}</div><small>${esc(s.cwd || "Desktop app")}</small></div>`, go: () => (location.hash = sessHash(s.node, s.id)) });
+  for (const s of agentsRunning().filter((s) => hit(s.agent, runningName(s), runningTaskLabel(s), s.cwd, s.node, s.name)).slice(0, 5))
+    res.push({ g: "Agents", html: `${avatar(s, "sm")}<div class="txt"><div>${esc(runningName(s))} · ${esc(s.node)}</div><small>${esc(runningTaskLabel(s) || s.cwd || "Desktop app")}</small></div>`, go: () => (location.hash = sessHash(s.node, s.id)) });
   for (const m of state.memory.filter((m) => hit(m.name)).slice(0, 4))
     res.push({ g: "Memory", html: `${ic("brain")}<div class="txt"><div>${esc(m.name)}</div><small>memory/</small></div>`, go: () => previewFile("memory/" + m.name) });
   for (const h of state.handoffs.filter((h) => hit(h.from, h.to, h.note, h.title, h.task)).slice(0, 4))
@@ -390,22 +600,44 @@ function searchResults(q) {
 let qSel = 0, qRes = [];
 function renderSearch() {
   const q = $("#q").value.trim(), m = $("#q-res");
-  if (!q) { m.classList.add("hidden"); return; }
-  qRes = searchResults(q); qSel = Math.min(qSel, Math.max(qRes.length - 1, 0));
+  qRes = searchResults(q);
+  if (!q && !qRes.length) { closeMenus(); return; }
+  qSel = Math.min(qSel, Math.max(qRes.length - 1, 0));
   let g = "";
-  m.innerHTML = qRes.map((r, i) => (r.g !== g ? `<div class="mh">${(g = r.g)}</div>` : "") + `<div class="mi ${i === qSel ? "sel" : ""}" data-i="${i}">${r.html}</div>`).join("") || `<div class="none">No results for “${esc(q)}”</div>`;
+  m.innerHTML = qRes.map((r, i) => (r.g !== g ? `<div class="mh" role="presentation">${(g = r.g)}</div>` : "") +
+    `<div class="mi ${i === qSel ? "sel" : ""}" id="q-item-${i}" role="option" aria-selected="${i === qSel}" data-i="${i}">${r.html}</div>`).join("")
+    || `<div class="none">No results for “${esc(q)}”</div>`;
   closeMenus("#q-res"); m.classList.remove("hidden");
+  $("#q").setAttribute("aria-expanded", "true");
+  if (qRes.length) $("#q").setAttribute("aria-activedescendant", "q-item-" + qSel);
+  else $("#q").removeAttribute("aria-activedescendant");
+  if (qSel === 0) m.scrollTop = 0;
+  else $(".sel", m)?.scrollIntoView({block:"nearest"});
 }
-$("#q").oninput = () => { qSel = 0; renderSearch(); };
-$("#q").onfocus = renderSearch;
+function chooseResult(index) {
+  const result = qRes[index];
+  if (!result || $("#q-res").classList.contains("hidden")) return;
+  $("#q").value = ""; $("#q").blur(); closeMenus();
+  result.go();
+}
+$("#q").oninput = $("#q").onfocus = () => { qSel = 0; renderSearch(); };
+$("#q").onclick = () => { if ($("#q-res").classList.contains("hidden")) renderSearch(); };
 $("#q").onkeydown = (e) => {
+  if (e.isComposing) return;
   if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); qSel = (qSel + (e.key === "ArrowDown" ? 1 : -1) + qRes.length) % Math.max(qRes.length, 1); renderSearch(); }
-  else if (e.key === "Enter" && qRes[qSel]) { qRes[qSel].go(); $("#q").value = ""; $("#q").blur(); closeMenus(); }
-  else if (e.key === "Escape") { $("#q").blur(); closeMenus(); }
+  else if (e.key === "Enter") { e.preventDefault(); chooseResult(qSel); }
+  else if (e.key === "Escape" || e.key === "Tab") { if (e.key === "Escape") $("#q").blur(); closeMenus(); }
 };
-$("#q-res").onclick = (e) => { const it = e.target.closest(".mi[data-i]"); if (it) { qRes[+it.dataset.i].go(); $("#q").value = ""; closeMenus(); } };
+$("#q-res").onclick = (e) => { const it = e.target.closest(".mi[data-i]"); if (it) chooseResult(+it.dataset.i); };
 $("#kbd").textContent = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘ K" : "Ctrl K";
-document.addEventListener("keydown", (e) => { if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); $("#q").focus(); } });
+document.addEventListener("keydown", (e) => {
+  if (!(e.metaKey || e.ctrlKey) || e.key.toLowerCase() !== "k" || e.isComposing || $("dialog[open]")) return;
+  e.preventDefault();
+  const q = $("#q");
+  q.value = "";
+  if (document.activeElement === q) q.onfocus();
+  else q.focus();
+});
 $("#menu").onclick = () => $("#app").classList.toggle("nav-open");
 $("#scrim").onclick = () => $("#app").classList.remove("nav-open");
 $("#nav").addEventListener("click", (e) => { if (e.target.closest("a")) $("#app").classList.remove("nav-open"); });
@@ -428,7 +660,15 @@ function syncDashboardTabs(page) {
 
 async function route() {
   const hash = location.hash;
+  if (hash.startsWith("#preview?")) {
+    history.replaceState(history.state, "", "#files");
+    await route();
+    if (location.hash === "#files") await openPreviewHash(hash);
+    return;
+  }
   if (!hash.startsWith("#t/")) leaveTaskPage();
+  state.roundtable?.dispose();
+  state.roundtable = null;
   state.taskTimeline?.history.dispose();
   state.taskTimeline = null;
   if (attachmentDialog.open && attachmentView?.scope.hash !== hash) attachmentDialog.close();
@@ -439,6 +679,11 @@ async function route() {
   const participant = path.startsWith("s/") ? params.get("participant") || "" : "";
   const nextRoute = decodeURIComponent(taskRoute ? path : hash.slice(1));
   if (chatgptLaunchHash !== location.hash) chatgptLaunchHash = null;
+  if (nextRoute.startsWith("t/")) {
+    rememberTask(nextRoute.slice(2));
+    if (state.panel) closePanel();
+  }
+  closeMenus();
   state.route = nextRoute;
   syncDashboardTabs(nextRoute.split("/", 1)[0]);
   if (desktopTuiView && state.route !== `s/${desktopTuiView.session.node}/${desktopTuiView.session.id}`) clearDesktopTui();
@@ -455,35 +700,30 @@ async function route() {
     let scopedSession;
     if (participant && !task) { location.hash = "tasks"; return; }
     if (task) {
-      const record = state.tasks.find((item) => item.id === task);
-      if (!record || (!participant && !sessionTask({node, id}))) {
-        toast("The task's assigned chat changed. Open it again from Task Detail.", true);
-        location.hash = taskDetailHash(task);
-        return;
-      }
       state.cur = null;
+      if (!state.tasks.some(item => item.id === task)) return returnToTask(task);
       if (desktopTuiView) clearDesktopTui();
       $("#session").classList.add("hidden");
       $("#view").classList.remove("hidden");
       $("#view").textContent = "Opening task chat…";
+      // A pending panel refresh may have started before the restart. Resolve the link from a fresh roster.
+      const group = taskGroupRecord(task);
+      if (group.loading) await group.loading;
+      if (location.hash !== hash) return;
       await loadTaskGroup(task);
       if (location.hash !== hash) return;
-      if (!participant && !sessionTask({node, id})) { location.hash = taskDetailHash(task); return; }
-      const group = taskGroups.get(task);
-      const members = (group?.participants || []).filter((member) => taskMemberMatches(member, {node, id})
-        && (!participant || member.id === participant));
-      const member = members.length === 1 ? members[0] : null;
-      if (participant && (!member || member.state === "changed" || group.error)) {
-        toast(group.error || "That agent chat is no longer linked to this task.", true);
-        location.hash = taskDetailHash(task);
-        return;
+      if (group.error) return returnToTask(task, group.error);
+      const selected = resolveTaskMember(group.participants, node, id, participant);
+      // Legacy URLs without a participant refer only to the assigned chat.
+      const record = state.tasks.find(item => item.id === task);
+      if (!record || (!selected && (participant || group.participants.length || !sessionTask({node, id})))) return returnToTask(task);
+      if (!participant && selected && !taskMemberContinues(selected, record.assignee_node, record.assignee_session)) {
+        return returnToTask(task);
       }
-      const preferred = group?.participants?.find((entry) => entry.id === LS.get(taskRecipientKey(task, hash), "")
-        && !["offline", "unavailable", "changed"].includes(entry.state));
-      const selected = preferred || member || group?.participants?.find((entry) => !["offline", "unavailable", "changed"].includes(entry.state));
-      if (selected && selected.state !== "changed") {
-        state.sessionTaskMemberId = selected.id;
-        state.sessionTaskExplicitMember = true;
+      // The task page can read saved messages, but a stale terminal bookmark must never open a reused pane.
+      if (taskMemberHistoryOnly(selected)) return location.replace(taskPageHash(task));
+      if (selected) {
+        selectSessionMember(task, selected);
         node = selected.node;
         id = selected.session;
         scopedSession = taskMemberSession(selected);
@@ -507,9 +747,10 @@ async function route() {
       return;
     }
     if (!s) { toast("That session is no longer running.", true); location.hash = "agents"; return; }
-    closePanel(); openSession(s, priorTask !== state.sessionTaskId || priorMember !== state.sessionTaskMemberId);
+    closePanel(); openSession(s, priorTask !== state.sessionTaskId || priorMember !== state.sessionTaskMemberId,
+      params.get("tab") === "screen" && hasTerminal(s));
   } else {
-    if (["settings", "setup"].includes(nextRoute) && state.panel) closePanel();
+    if (["settings", "setup", "discuss"].includes(nextRoute.split("/")[0]) && state.panel) closePanel();
     state.cur = null; renderView(); $("#view").scrollTop = 0;
     if (task && state.tasks.some((t) => t.id === task)) openTask(task);
   }
@@ -517,7 +758,7 @@ async function route() {
 }
 window.addEventListener("hashchange", route);
 const PAGES = () => ({ "": pageDashboard, projects: pageProjects, tasks: pageTasks, agents: pageAgents, history: pageHistory, memory: pageMemory,
-  handoffs: pageHandoffs, artifacts: pageArtifacts, files: pageFiles, settings: pageSettings, setup: pageSetup, t: pageTask,
+  handoffs: pageHandoffs, artifacts: pageArtifacts, files: pageFiles, settings: pageSettings, setup: pageSetup, t: pageTask, discuss: () => pageDiscuss(),
   network: pageNetwork });
 function renderView(keepScroll) {
   const r = state.route.split("/")[0];
@@ -554,11 +795,15 @@ function taskBadge(t) {
   }
   return "";
 }
+function taskChatLink(t) {
+  return `<a class="task-open-chat icon-btn sm" draggable="false" href="${taskPageHash(t.id)}"
+    aria-label="Open chat for ${esc(t.title)}" title="Open task chat · ${esc(t.id)}">${ic("chat")}</a>`;
+}
 function taskCard(t, showProj) {
   const done = t.checklist.filter((c) => c.done).length, n = t.checklist.length;
   const acceptanceHint = ["Acceptance criteria passed", acceptanceSourceLabel(t)].filter(Boolean).join(" · ");
   return `<div class="tcard ${state.taskId === t.id ? "on" : ""}" draggable="true" data-task="${esc(t.id)}">
-    <div class="tt"><button class="chk ${t.status === "done" ? "on" : ""}" data-done="${esc(t.id)}" aria-label="Mark done">${ic("check")}</button><span>${esc(t.title)}</span></div>
+    <div class="tt"><button class="chk ${t.status === "done" ? "on" : ""}" data-done="${esc(t.id)}" aria-label="Mark done">${ic("check")}</button><span>${esc(t.title)}</span>${taskChatLink(t)}</div>
     ${t.tags.length ? `<div class="tags">${t.tags.map((g) => `<span class="tag">${esc(g)}</span>`).join("")}</div>` : ""}
     ${showProj ? `<div>${pchip(t.project)}</div>` : ""}
     <div class="meta">${t.assignee ? `<span class="mini">${avatar(t.assignee, "xs")}${esc(agentInfo(t.assignee).label)}</span>` : ""}${taskBadge(t)}
@@ -578,7 +823,7 @@ function listHTML(tasks, showProj) {
   return `<div class="card-b" style="overflow-x:auto"><table class="tlist"><thead><tr><th>Task</th><th>Status</th><th>Assignee</th><th>Priority</th><th>Due</th><th>Progress</th></tr></thead><tbody>${
     tasks.slice().sort((a, b) => order(a) - order(b) || PRANK[a.priority] - PRANK[b.priority]).map((t) => {
       const done = t.checklist.filter((c) => c.done).length, n = t.checklist.length;
-      return `<tr data-task="${esc(t.id)}"><td><b>${esc(t.title)}</b> <span class="muted small">${esc(t.id)}</span>${showProj ? `<div>${pchip(t.project)}</div>` : ""}</td><td><span class="st ${t.status}">${stLabel(t.status)}</span> ${taskBadge(t)}</td>
+      return `<tr data-task="${esc(t.id)}"><td>${taskChatLink(t)}<b>${esc(t.title)}</b> <span class="muted small">${esc(t.id)}</span>${showProj ? `<div>${pchip(t.project)}</div>` : ""}</td><td><span class="st ${t.status}">${stLabel(t.status)}</span> ${taskBadge(t)}</td>
         <td>${t.assignee ? `<span class="mini">${avatar(t.assignee, "xs")} ${esc(agentInfo(t.assignee).label)}</span>` : `<span class="muted">—</span>`}</td>
         <td><span class="mini prio-${t.priority}">${ic("flag")} ${t.priority}</span></td><td>${esc(fmtDue(t.due)) || `<span class="muted">—</span>`}</td>
         <td>${n ? `<div class="prog" style="min-width:110px"><div class="bar"><span style="width:${Math.round(done / n * 100)}%"></span></div><b>${done}/${n}</b></div>` : `<span class="muted">—</span>`}</td></tr>`;
@@ -617,8 +862,8 @@ function bindBoard(root) {
     patchTask(t.id, { status: t.status === "done" ? "todo" : "done" });
   }));
   $$("[data-task]", root).forEach((c) => {
-    c.onclick = (e) => { if (!e.target.closest("[data-done]")) openOverview(c.dataset.task); };  // overview first
-    c.ondblclick = (e) => { if (!e.target.closest("[data-done]")) location.hash = "#t/" + encodeURIComponent(c.dataset.task); };
+    c.onclick = (e) => { if (!e.target.closest("[data-done], .task-open-chat")) openOverview(c.dataset.task); };  // overview first
+    c.ondblclick = (e) => { if (!e.target.closest("[data-done], .task-open-chat")) location.hash = taskPageHash(c.dataset.task); };
     c.ondragstart = (e) => { e.dataTransfer.setData("text/plain", c.dataset.task); c.classList.add("dragging"); };
     c.ondragend = () => c.classList.remove("dragging");
   });
@@ -637,6 +882,12 @@ function bindView() {
   if (setup) loadMachineSetup(setup);
   const networkPage = $("#network-page", v);
   if (networkPage) loadNetwork(networkPage);
+  const handoffs = $("#handoffs-page", v);
+  if (handoffs) bindHandoffsPage(handoffs);
+  const library = $(".library", v);
+  if (library) bindLibrary(library);
+  const workspace = $("#workspace-page", v);
+  if (workspace) bindWorkspace(workspace);
   const history = $("#history-page", v);
   if (history) bindHistoryPage(history);
   bindBoard(v);
@@ -657,7 +908,12 @@ const ACTIONS = {
 };
 async function uploadTo(dir, files) {
   const fd = new FormData(); for (const f of files) fd.append("file", f, f.name);
-  try { const r = await api(`/api/fs/upload?path=${encodeURIComponent(dir)}`, { method: "POST", body: fd }); toast(`Uploaded ${r.saved.length} file(s)`); renderView(); }
+  try {
+    const r = await api(`/api/fs/upload?path=${encodeURIComponent(dir)}`, { method: "POST", body: fd });
+    const replaced = r.replaced?.length || 0;
+    toast(replaced ? `Saved ${r.saved.length} · Replaced ${replaced} in place` : `Uploaded ${r.saved.length} file(s)`);
+    renderView();
+  }
   catch (e) { toast(e.message, true); }
 }
 const secH = (t, first) => `<h3 class="muted small" style="margin:${first ? 0 : 26}px 6px 10px;text-transform:uppercase;letter-spacing:.07em">${t}</h3>`;
@@ -667,19 +923,19 @@ function pageDashboard() {
   const greet = h < 5 ? "Working late" : h < 12 ? "Good morning" : h < 18 ? "Good afternoon" : "Good evening";
   const ag = agentsRunning().slice().sort((a, b) => (b.activity || 0) - (a.activity || 0));
   const agentsW = ag.slice(0, 4).map((s) => `<div class="wi" data-go="${sessHash(s.node, s.id)}">${avatar(s, "lg")}<div class="txt">
-      <div class="a"><span>${esc(agentInfo(s).label)}</span><span class="pill ${sessState(s)}">${STATE_LABEL[sessState(s)]}</span></div>
+      <div class="a"><span>${esc(runningName(s))}</span><span class="pill ${sessState(s)}">${STATE_LABEL[sessState(s)]}</span></div>
       <div class="b">${esc(s.node)} · ${s.activity ? "Last active " + ago(s.activity, " ago") : esc(agentInfo(s).sub)}</div></div>${ic("chev", "arrow")}</div>`).join("")
     || `<div class="empty-w">No open agent sessions. <a href="#agents">Start one</a>.</div>`;
-  const wsW = state.stats.map((f) => `<div class="wi" data-go="files/${esc(f.name)}">${ic("folder", "fold")}<div class="txt"><div class="a"><span>${esc(f.name)}</span></div></div><span class="t">${f.items} item${f.items === 1 ? "" : "s"}</span></div>`).join("");
+  const wsW = state.stats.map((f) => `<div class="wi" data-go="files/${esc(f.name)}">${ic("folder", "fold")}<div class="txt"><div class="a"><span>${esc(f.name)}</span></div></div><span class="t">${workspaceCount(f)}</span></div>`).join("");
   const hoW = state.handoffs.slice(0, 4).map((x) => `<div class="wi" data-preview="${esc(x.rel)}"><span class="pair">${avatar(x.from, "sm")}${ic("right", "arrow")}${avatar(x.to, "sm")}</span>
       <div class="txt"><div class="a"><span>${esc(agentInfo(x.from).label)} → ${esc(agentInfo(x.to).label)}</span></div><div class="b">${esc(x.note || x.title || x.from_node + " → " + x.to_node)}</div></div><span class="t">${ago(x.mtime, " ago")}</span></div>`).join("")
-    || `<div class="empty-w">No handoffs yet. Use <b>Handoff</b> in any agent session.</div>`;
+    || `<div class="empty-w">No saved notes yet. <a href="#handoffs">View agent exchanges</a></div>`;
   return `<div class="page"><div class="ph"><div><h1>Dashboard</h1><p>${greet}. Your agents, tasks, handoffs and shared workspace in one place.</p></div></div>
     <div class="dash">${boardCard("Task Board")}
       <div class="row3w">
         <div class="card"><div class="card-h">${ic("bolt")}<h2>Active Agents</h2><a class="icon-btn sm go" href="#agents">${ic("right")}</a></div><div class="card-b wl">${agentsW}</div></div>
-        <div class="card"><div class="card-h">${ic("folder")}<h2>Shared Workspace</h2><a class="icon-btn sm go" href="#files">${ic("right")}</a></div><div class="card-b wl">${wsW}</div></div>
-        <div class="card"><div class="card-h">${ic("handoff")}<h2>Recent Handoffs</h2><a class="icon-btn sm go" href="#handoffs">${ic("right")}</a></div><div class="card-b wl">${hoW}</div></div>
+        <div class="card"><div class="card-h">${ic("folder")}<h2>Workspace</h2><a class="icon-btn sm go" href="#files">${ic("right")}</a></div><div class="card-b wl">${wsW}</div></div>
+        <div class="card"><div class="card-h">${ic("handoff")}<h2>Saved Handoff Notes</h2><a class="icon-btn sm go" href="#handoffs">${ic("right")}</a></div><div class="card-b wl">${hoW}</div></div>
       </div></div></div>`;
 }
 function pageTasks() {
@@ -757,11 +1013,16 @@ function pageAgents() {
       ${nodes.map((n) => `<div class="machine-node">${agentMachineNode(n, ag, true)}</div>`).join("")}</div>`;
   }).join("") || `<div class="blank">No machines connected. <a href="#setup">Set up a machine</a></div>`;
   const sessions = ag.slice().sort((a, b) => (b.activity || 0) - (a.activity || 0)).map((s) => {
-    const task = state.tasks.find((t) => t.assignee_session === s.id && t.assignee_node === s.node && t.status !== "done");
-    return `<div class="card gc" data-go="${sessHash(s.node, s.id)}"><div class="gh">${avatar(s, "lg")}<div><b>${esc(agentInfo(s).label)}</b><small>${esc(s.node)} · ${esc(s.kind === "gui" ? "Desktop app" : s.name)}</small></div>
+    const task = runningTaskLabel(s);
+    const detail = [s.node, s.kind === "gui" ? "Desktop app" : runningModel(s) || s.name].filter(Boolean).join(" · ");
+    return `<div class="card gc" data-go="${sessHash(s.node, s.id)}"><div class="gh">${avatar(s, "lg")}
+      <div><b>${esc(runningName(s))}</b><small title="${esc(s.name || detail)}">${esc(detail)}</small></div>
       <span class="pill ${sessState(s)}">${STATE_LABEL[sessState(s)]}</span></div>
-      ${s.cwd ? `<div class="foot">${ic("folder")} <code>${esc(s.cwd)}</code></div>` : ""}
-      <div class="foot">${task ? `${ic("tasks")} ${esc(task.id)} · ${esc(task.title)}` : s.activity ? `${ic("clock")} Last active ${ago(s.activity, " ago")}` : ""}</div></div>`;
+      ${s.isolation_id ? `<div class="foot">${ic("shield")}Isolated agent · ${esc(s.isolation_pending || 0)} pending</div>` : ""}
+      ${task ? `<div class="foot">${ic("tasks")}<b class="running-line" title="${esc(task)}">${esc(task)}</b></div>` : ""}
+      ${s.cwd ? `<div class="foot">${ic("folder")}<code class="running-line" title="${esc(s.cwd)}">${esc(runningFolder(s))}</code></div>` : ""}
+      ${s.activity ? `<div class="foot">${ic("clock")} Last active ${ago(s.activity, " ago")}</div>` : ""}
+      ${waitingForChat(s) ? `<div class="foot">${ic("link")} No verified chat yet</div>` : ""}</div>`;
   }).join("") || `<div class="blank">No open agent sessions.</div>`;
   return `<div class="page"><div class="ph"><div><h1>Agents</h1><p>Native agents on your machines${state.desktopApps ? " — terminal agents through tmux, desktop apps through GUI2TUI" : ", running in tmux"}.</p></div>
     <div class="acts"><a class="btn ghost sm" href="#history">${ic("clock")}Past sessions</a><button class="btn primary sm" data-act="newagent">${ic("plus")}Start an agent</button></div></div>
@@ -870,12 +1131,14 @@ async function previewSession(h, before) {
   let r;
   try { r = await api(`/api/nodes/${encodeURIComponent(h.node)}/history?${q}`); } catch (e) { return toast(e.message, true); }
   if (request !== historyPreviewRequest || location.hash !== route || state.panel !== "history") return;
-  if (before !== undefined && r.revision !== state.pvRevision) return previewSession(h);
+  const revision = r.messages_revision ?? r.revision;
+  if (before !== undefined && revision !== state.pvRevision) return previewSession(h);
   const msgs = before !== undefined && state.pvMsgs ? [...r.messages, ...state.pvMsgs] : r.messages;
-  state.pvMsgs = msgs; state.pvRevision = r.revision;
+  state.pvMsgs = msgs; state.pvRevision = revision;
+  state.pvWork = h.agent === "agy" && !h.isolation_id ? mergeGeminiWork(before === undefined ? [] : state.pvWork, r, r.first) : [];
   const online = (r.node_online ?? h.node_online) !== false;
   const action = online && h.running ? `<a class="btn soft sm" href="${sessHash(h.node, h.running)}">Open</a>`
-    : online && h.resumable ? `<button class="btn primary sm" id="pv-resume">Resume</button>` : "";
+    : online && h.resumable && !h.isolation_id ? `<button class="btn primary sm" id="pv-resume">Resume</button>` : "";
   showPanel(`<div class="pn-h">${avatar(h.agent, "sm")}<b title="${esc(histTitle(h))}">${esc(r.title || histTitle(h))}</b>${action}<button class="icon-btn sm" id="pn-x">${ic("x")}</button></div>
     <div class="pv-meta"><div>${esc(agentInfo(h.agent).label)} on <b>${esc(h.node)}</b> · ${r.total} messages${r.saved ? ` · Saved ${ago(r.saved_at, " ago")}` : ""}${online ? "" : " · Source offline"}</div><div><code>${esc(h.cwd)}</code></div></div>
     <div class="pv-chat"></div>`);
@@ -883,21 +1146,15 @@ async function previewSession(h, before) {
   const chat = $(".pv-chat", $("#panel"));
   redrawHistoryTranslation = () => {
     if (!chat.isConnected || location.hash !== route || state.panel !== "history") return;
-    const mode = translationEnabled() ? translationMode(JSON.stringify(["history", h.node, h.path, r.revision])) : null;
+    const mode = translationEnabled() ? translationMode(JSON.stringify(["history", h.node, h.path, revision])) : null;
     chat.innerHTML = (r.has_more ? `<div class="earlier"><button class="btn ghost xs" id="pv-earlier">Load earlier messages</button></div>` : "")
-      + renderMessages(msgs, "", h.agent, false, mode, r.first);
+      + renderMessages(msgs, "", h.agent, false, mode, r.first, false, () => chatFileDir(h));
+    if (state.pvWork.length) updateGeminiWork(chat, state.pvWork);
     if ($("#pv-earlier", chat)) $("#pv-earlier", chat).onclick = () => previewSession(h, r.first);
     bindMessageTranslations(chat, msgs, mode, r.first, refreshChatTranslationDisplay);
   };
   redrawHistoryTranslation();
   if (before === undefined) $("#panel").scrollTop = $("#panel").scrollHeight;
-}
-function pageHandoffs() {
-  return `<div class="page"><div class="ph"><div><h1>Handoffs</h1><p>Every time work moves between agents, the conversation is saved to <code>handoffs/</code>.</p></div></div>
-    <div class="card"><div class="card-b wl" style="padding-top:8px">${state.handoffs.map((x) => `<div class="wi" data-preview="${esc(x.rel)}">
-      <span class="pair">${avatar(x.from, "sm")}${ic("right", "arrow")}${avatar(x.to, "sm")}</span>
-      <div class="txt"><div class="a"><span>${esc(agentInfo(x.from).label)} <span class="muted">on ${esc(x.from_node)}</span> → ${esc(agentInfo(x.to).label)} <span class="muted">on ${esc(x.to_node)}</span></span>${x.task ? `<span class="tag">${esc(x.task)}</span>` : ""}</div>
-      <div class="b">${esc(x.note || x.title || x.rel)}</div></div><span class="t">${ago(x.mtime, " ago")}</span></div>`).join("") || `<div class="empty-w">No handoffs yet.</div>`}</div></div></div>`;
 }
 function asyncPage(title, loader) {
   const route0 = state.route;
@@ -906,49 +1163,197 @@ function asyncPage(title, loader) {
     .catch((e) => toast(e.message, true));
   return quiet ? $("#view").innerHTML : `<div class="page"><div class="ph"><div><h1>${title}</h1><p class="muted">Loading…</p></div></div></div>`;
 }
-function pageMemory() {
-  return asyncPage("Memory", async () => {
-    const r = await api("/api/fs?path=memory");
-    const items = r.items.filter((x) => !x.dir && /\.(md|txt)$/i.test(x.name));
-    const texts = await Promise.all(items.slice(0, 40).map((x) => api(fsUrl("memory/" + x.name)).catch(() => "")));
-    return `<div class="page"><div class="ph"><div><h1>Memory</h1><p>Durable notes every agent can read — preferences, decisions, facts. Stored in <code>memory/</code>.</p></div>
-      <div class="acts"><button class="btn primary sm" data-act="newnote">${ic("plus")}New note</button></div></div>
-      <div class="grid-cards">${items.map((x, i) => { const t = String(texts[i] || ""); const h = t.match(/^#\s+(.+)$/m) || t.match(/^name:\s*(.+)$/m);
-        const body = t.replace(/^---[\s\S]*?---\n?/, "").replace(/^#.*$/gm, "").trim();
-        return `<div class="card gc" data-preview="memory/${esc(x.name)}"><div class="gh"><span class="avatar" style="--c:#8b5cf6">${ic("brain")}</span><div><b>${esc(h ? h[1] : x.name.replace(/\.md$/, ""))}</b><small>${esc(x.name)} · ${ago(x.mtime, " ago")}</small></div></div><p>${esc(body.slice(0, 240))}</p></div>`; }).join("")
-        || `<div class="blank">No memory notes yet. Agents add notes here when they learn something others should know — or write one yourself.</div>`}</div></div>`;
-  });
-}
 const isImg = (n) => /\.(png|jpe?g|gif|webp|svg)$/i.test(n);
-function pageArtifacts() {
-  const sub = state.route.slice("artifacts".length + 1), dir = "artifacts" + (sub ? "/" + sub : "");
-  return asyncPage("Artifacts", async () => {
-    const r = await api(`/api/fs?path=${encodeURIComponent(dir)}`);
-    const up = sub ? `<div class="card gc" data-go="artifacts${sub.includes("/") ? "/" + esc(sub.split("/").slice(0, -1).join("/")) : ""}"><div class="thumb">${ic("back")}</div><div class="gh"><div><b>Back</b></div></div></div>` : "";
-    return `<div class="page"><div class="ph"><div><h1>Artifacts</h1><p>Deliverables your agents produced, in <code>${esc(dir)}/</code>.</p></div>
-      <div class="acts"><button class="btn ghost sm" data-act="upload" data-dir="${esc(dir)}">${ic("upload")}Upload</button></div></div>
-      <div class="grid-cards">${up}${r.items.map((x) => { const rel = dir + "/" + x.name;
-        return x.dir ? `<div class="card gc" data-go="artifacts/${esc((sub ? sub + "/" : "") + x.name)}"><div class="thumb">${ic("folder")}</div><div class="gh"><div><b>${esc(x.name)}</b><small>Folder</small></div></div></div>`
-          : `<div class="card gc" data-preview="${esc(rel)}"><div class="thumb" ${isImg(x.name) ? `style="background-image:url('${fsUrl(rel)}')"` : ""}>${isImg(x.name) ? "" : ic("file")}</div>
-            <div class="gh"><div><b>${esc(x.name)}</b><small>${fmtSize(x.size)} · ${ago(x.mtime, " ago")}</small></div></div></div>`; }).join("")
-        || (sub ? "" : `<div class="blank">Nothing here yet. Agents are told to put deliverables in <code>artifacts/</code>.</div>`)}</div></div>`;
-  });
+// Only the Workspace browser adds linked records. Files, uploads and attachment pickers
+// continue to use the real /api/fs paths, including when a linked file has the same name.
+function workspaceCount(row) {
+  if (row.linked === null) return row.name === "artifacts" ? "Open to review" : "Open to check";
+  const kinds = {artifacts:["deliverable", "deliverables"], handoffs:["exchange", "exchanges"],
+    memory:["memory", "memories"], tasks:["task", "tasks"]};
+  const counts = row.linked === row.items && Object.hasOwn(kinds, row.name) ? kinds[row.name] : ["item", "items"];
+  return `${Number(row.items)} ${counts[row.items === 1 ? 0 : 1]}`;
 }
+
+const folderRoute = rel => rel.split("/").map(encodeURIComponent).join("/");
+const workspacePath = rel => "files/" + folderRoute(rel);
+function workspaceCrumbs(path) {
+  if (!path) return "";
+  const parts = path.split("/");
+  const crumbs = [`<a href="#files">Workspace</a>`, ...parts.map((part, i) =>
+    i === parts.length-1 ? `<span aria-current="page">${esc(part)}</span>` :
+      `<a href="#${esc(workspacePath(parts.slice(0,i+1).join("/")))}">${esc(part)}</a>`)];
+  return `<nav class="crumbs" aria-label="Workspace path">${crumbs.join(ic("chev"))}</nav>`;
+}
+
 function pageFiles() {
-  const path = state.route.slice("files".length + 1);
-  return asyncPage("Workspace", async () => {
-    const r = await api(`/api/fs?path=${encodeURIComponent(path)}`);
-    const parts = r.path ? r.path.split("/") : [];
-    const crumbs = [`<a href="#files">workspace</a>`].concat(parts.map((p, i) => `<a href="#files/${esc(parts.slice(0, i + 1).join("/"))}">${esc(p)}</a>`)).join("<span>/</span>");
-    return `<div class="page"><div class="ph"><div><h1>Workspace</h1><div class="crumbs" style="margin-top:6px">${crumbs}</div></div>
-      <div class="acts"><button class="btn ghost sm" data-act="upload" data-dir="${esc(r.path)}">${ic("upload")}Upload</button></div></div>
-      <div class="card"><div class="card-b" style="padding-top:8px">${r.path ? `<div class="fs-row" data-go="files/${esc(parts.slice(0, -1).join("/"))}"><span class="avatar sm" style="--c:#8a8b90">${ic("back")}</span><span class="nm">..</span></div>` : ""}
-      ${r.items.map((it) => { const rel = (r.path ? r.path + "/" : "") + it.name;
-        return it.dir ? `<div class="fs-row" data-go="files/${esc(rel)}"><span class="avatar sm" style="--c:#e0a32e">${ic("folder")}</span><span class="nm">${esc(it.name)}</span><span class="sz">${ago(it.mtime, " ago")}</span></div>`
-          : `<div class="fs-row" data-preview="${esc(rel)}"><span class="avatar sm" style="--c:${isImg(it.name) ? "#ea8a1a" : "#2563eb"}">${ic(isImg(it.name) ? "image" : "file")}</span><span class="nm">${esc(it.name)}</span><span class="sz">${fmtSize(it.size)}</span></div>`; }).join("")
-        || `<div class="empty-w">This folder is empty.</div>`}</div></div></div>`;
-  });
+  const path = state.route.slice("files".length + 1).replace(/\/+$/, "");
+  const current = $("#workspace-page");
+  if (current?.dataset.folder === path) {
+    current.reloadFiles();
+    return;
+  }
+  return `<div class="page" id="workspace-page" data-folder="${esc(path)}" data-project="">
+    <div class="ph"><div><h1>Workspace</h1>${workspaceCrumbs(path)}</div>
+      <div class="acts">
+        <label class="hsearch">${ic("search")}<input type="search" placeholder="Search this folder" aria-label="Search this folder"></label>
+        ${path === "memory" ? `<button type="button" class="btn ghost sm" id="memory-add">${ic("plus")}Add memory</button>` : ""}
+        <button type="button" class="btn ghost sm" data-act="upload" data-dir="${esc(path)}" title="Upload to the shared folder">${ic("upload")}${path === "memory" ? "Upload shared file" : "Upload"}</button>
+      </div>
+    </div>
+    <div class="card ws-files">
+      <div class="ws-head"><span>Name</span><span>Details</span><span>Modified</span></div>
+      <div class="ws-status"></div>
+      <div class="ws-entries"><div class="empty-w">Loading…</div></div>
+    </div></div>`;
 }
+
+// A linked entry has an original file path or an in-app action. Never invent a
+// filesystem path for a private memory or an exchange.
+function workspaceEntries(path, files, linked) {
+  const rows = files.map(file => ({...file, rel:[path, file.name].filter(Boolean).join("/")}));
+  if (path === "artifacts") {
+    for (const file of linked) rows.push({...file, source:fileParent(file.rel), linked:true});
+  } else if (path === "tasks") {
+    const byPath = new Map(rows.map(r => [r.rel, r]));
+    for (const t of state.tasks) {
+      if (!t.rel) continue;
+      let row = byPath.get(t.rel);
+      if (!row && t.rel.startsWith("projects/")) {
+        row = {rel:t.rel, mtime:t.mtime, linked:true};
+        rows.push(row);
+      }
+      if (row && !row.dir) Object.assign(row, {name:base(t.rel), source:t.title, task:t.id,
+        project:t.project, info:projTitle(t.project)});
+    }
+  } else if (path === "handoffs") {
+    for (const x of linked) {
+      const {from,to,label} = handoffInfo(x);
+      rows.push({name:`${from} → ${to}`, source:[x.task,x.title].filter(Boolean).join(" · "),
+        task:x.task, exchange:x, mtime:x.updated || x.created, info:label});
+    }
+  } else if (path === "memory") {
+    for (const m of linked) rows.push({name:m.text,
+      source:[m.project ? projTitle(m.project) : "Global", memoryKind(m)].join(" · "),
+      memory:m, mtime:m.updated, info:m.status === "pending" ? (memoryChange(m) || "Needs review") :
+        m.isolated ? "Isolated access" : "Active"});
+  }
+  for (const r of rows) {
+    if (r.dir) {
+      const stats = !path && state.stats.find(s => s.name === r.name);
+      r.info = stats ? workspaceCount(stats) : "Folder";
+      // The on-disk directory mtime doesn't reflect changes in a linked index.
+      if (stats?.linked || stats?.linked === null) r.mtime = 0;
+    } else if (!r.info) r.info = fmtSize(r.size);
+    r.search = [r.name, r.source, r.info, r.task, r.project].filter(Boolean).join(" ").toLowerCase();
+  }
+  return rows.sort((a,b) => Number(!!b.dir) - Number(!!a.dir));
+}
+
+const workspaceTime = new Intl.DateTimeFormat(undefined, {month:"short", day:"numeric", hour:"2-digit", minute:"2-digit", hour12:false});
+function workspaceRow(r, index, path) {
+  const [icon, color] = r.dir ? ["folder","#e0a32e"] : r.exchange ? ["handoff","#0d9488"] :
+    r.memory ? ["brain","#8964ce"] : r.task && path === "tasks" ? ["tasks","#2563eb"] :
+    isImg(r.name) ? ["image","#ea8a1a"] : ["file","#2563eb"];
+  const go = r.dir && esc(workspacePath(r.rel));
+  const attr = r.dir ? `href="#${go}" data-go="${go}"` : r.memory ? `data-memory="${esc(r.memory.id)}"` :
+    r.exchange ? `data-exchange="${esc(r.exchange.id)}"` : `data-preview="${esc(r.rel)}"`;
+  const tag = r.dir ? "a" : "button";
+  const date = toSec(r.mtime) ? new Date(toSec(r.mtime)*1000) : null;
+  const pending = r.memory?.status === "pending";
+  const task = r.task ? `<a class="icon-btn" href="${taskPageHash(r.task)}" title="Open task ${esc(r.task)}" aria-label="Open task ${esc(r.task)}">${ic("chat")}</a>` : "";
+  const download = !r.dir && r.rel ? `<a class="icon-btn" href="${esc(fsUrl(r.rel))}" download aria-label="Download ${esc(r.name)}" title="Download">${ic("download")}</a>` : "";
+  let actions = task + download;
+  if (r.memory) {
+    actions = (pending && !memoryChange(r.memory) ? `<button class="icon-btn ws-approve" data-approve title="Approve" aria-label="Approve">${ic("check")}</button>` : "")
+      + `<button class="icon-btn danger" data-forget title="${pending ? "Dismiss" : "Forget"}" aria-label="${pending ? "Dismiss" : "Forget"}">${ic("trash")}</button>`;
+  } else if (!r.dir && !r.linked && (path === "artifacts" || path.startsWith("artifacts/"))) {
+    actions += `<button class="icon-btn" data-replace="${esc(r.name)}" title="Replace" aria-label="Replace ${esc(r.name)}">${ic("upload")}</button>`;
+  }
+  return `<div class="fs-row" data-row="${index}"${r.linked ? " data-linked" : ""}>
+    <${tag} class="ws-main" ${attr} title="${esc(r.rel || r.name)}">
+      <span class="ws-title"><span class="avatar sm" style="--c:${color}">${ic(icon)}</span>
+        <span class="nm"><span dir="auto">${esc(r.name)}</span>${r.source ? `<small dir="auto">${esc(r.source)}</small>` : ""}</span>
+      </span>
+      <span class="sz${pending ? " ws-pending" : ""}">${esc(r.info)}</span>
+      ${date ? `<time class="ws-date" datetime="${date.toISOString()}" title="${esc(date.toLocaleString())}"><span>${esc(workspaceTime.format(date))}</span><span>${ago(r.mtime," ago")}</span></time>` : '<span class="ws-date">—</span>'}
+      ${r.dir ? ic("chev") : ""}
+    </${tag}>
+    ${actions ? `<span class="ws-actions">${actions}</span>` : ""}
+  </div>`;
+}
+
+function bindWorkspace(page) {
+  const path = page.dataset.folder, search = $('input[type="search"]', page);
+  const list = $(".ws-entries", page), status = $(".ws-status", page);
+  const endpoint = new Map([["memory","memories"],["artifacts","project-artifacts"],["handoffs","task-exchanges"]]).get(path);
+  const replacing = new Set();
+  let rows = [], ticket = 0;
+  function draw() {
+    const q = search.value.trim().toLowerCase();
+    const html = rows.map((r,i) => !q || r.search.includes(q) ? workspaceRow(r,i,path) : "").join("");
+    list.innerHTML = html || (status.textContent ? "" :
+      `<div class="empty-w">${q ? "No matching items." : "This folder is empty."}</div>`);
+  }
+  async function load(review = false) {
+    const request = ++ticket;
+    const [folder, index] = await Promise.all([
+      api("/api/fs?path=" + encodeURIComponent(path), {cache:"no-store"}).catch(() => null),
+      path === "artifacts" && review === true ? post("/api/project-artifacts/review", {}).catch(() => null) :
+        endpoint ? api("/api/" + endpoint, {cache:"no-store"}).catch(() => null) : null
+    ]);
+    if (request !== ticket || !page.isConnected) return;
+    const errors = [];
+    if (!folder) errors.push("Shared files are unavailable.");
+    if (endpoint && (!Array.isArray(index?.items) || index.status === "unavailable"))
+      errors.push("Linked items are unavailable.");
+    const retry = path === "artifacts" && index?.status === "unavailable"
+      ? '<button class="btn ghost xs" data-review title="Uses Codex quota to check filenames and task goals">Review again</button>'
+      : '<button class="btn ghost xs">Retry</button>';
+    status.innerHTML = errors.length ? `<div role="alert">${errors.join(" ")} ${retry}</div>` :
+      index?.status === "reviewing" ? '<div role="status">Reviewing project deliverables…</div>' : "";
+    rows = workspaceEntries(path, folder?.items || [], index?.items || []);
+    draw();
+  }
+  status.onclick = e => {
+    const button = e.target.closest("button");
+    if (!button) return;
+    button.disabled = true;
+    load(button.hasAttribute("data-review"));
+  };
+  search.oninput = draw;
+  page.reloadFiles = page.reloadMemories = load;
+  const add = $("#memory-add", page);
+  if (add) add.onclick = () => memoryDialog(page, null, "add", "");
+  list.onclick = async e => {
+    const button = e.target.closest("button");
+    if (!button) return;
+    const r = rows[button.closest(".fs-row").dataset.row];
+    if (button.hasAttribute("data-replace")) {
+      chooseArtifactReplacement(r.name, async file => {
+        if (!page.isConnected || replacing.has(r.name)) return;
+        replacing.add(r.name);
+        button.disabled = true;
+        try {
+          if (await replaceSharedArtifact(path, r.name, file) && page.isConnected) await load();
+        } catch (err) { toast(err.message, true); }
+        finally { button.disabled = false; replacing.delete(r.name); }
+      });
+    } else if (r.exchange) {
+      showHandoff(page, {x:r.exchange, label:r.info});
+    } else if (button.hasAttribute("data-approve")) {
+      button.disabled = true;
+      try {
+        await send("PATCH", "/api/memories/" + encodeURIComponent(r.memory.id), {status:"active"});
+        if (page.isConnected) await load();
+      } catch (err) { toast(err.message, true); button.disabled = false; }
+    } else if (r.memory) {
+      const action = button.hasAttribute("data-forget") ? "forget" : memoryChange(r.memory) ? "review" : "edit";
+      memoryDialog(page, r.memory, action, r.memory.project, rows.map(x => x.memory).filter(Boolean));
+    } else previewFile(r.rel);
+  };
+  load();
+}
+
 const translationSettingsPath = "/api/settings/translation";
 const translationSessions = new Map();
 let translationSettings = null, translationSettingsError = "", translationSettingsRead = null;
@@ -997,7 +1402,8 @@ function renderTranslationSettings(fill = false) {
   $("#translation-save").disabled = !translationSettings || busy || (!hasKey && enabled.checked);
   const qwen = $("#translation-provider").value === "qwen";
   $("#translation-base").placeholder = qwen ? "https://dashscope.aliyuncs.com/compatible-mode/v1" : "https://api.openai.com/v1";
-  $("#translation-model").placeholder = qwen ? "qwen-mt-flash" : "gpt-6-luna";
+  $("#translation-model").placeholder = qwen ? "qwen-mt-flash" : "Enter the model ID for this endpoint";
+  $("#translation-model").required = !qwen;
   if (translationSettingsError) $("#translation-setting-note").textContent = translationSettingsError;
 }
 function applyTranslationSettings(settings) {
@@ -1495,13 +1901,221 @@ function showPanel(html) {
     };
   }
 }
+const fileParent = rel => rel.split("/").slice(0, -1).join("/");
+const filePreviewHash = (path, fragment = "") => "#preview?" + new URLSearchParams({path, fragment});
+function openPreviewHash(hash) {
+  const params = new URLSearchParams(hash.slice("#preview?".length));
+  return openWorkspaceFile(params.get("path") || "", params.get("fragment") || "");
+}
+document.addEventListener("click", e => {
+  const link = e.target.closest("a[data-workspace-link]");
+  if (!link || e.defaultPrevented || e.button || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+  e.preventDefault();
+  openPreviewHash(link.hash);
+});
+
+function previewHtml(text, title) {
+  // Keep workspace files out of AIHub's origin, even when the file contains scripts.
+  const frame = document.createElement("iframe");
+  frame.title = title;
+  frame.setAttribute("sandbox", "allow-scripts allow-downloads allow-popups");
+  frame.referrerPolicy = "no-referrer";
+  const policy = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; " +
+    "media-src data: blob:; font-src data:; base-uri 'none'; form-action 'none'";
+  frame.srcdoc = '<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="' +
+    policy + '"><meta name="referrer" content="no-referrer">' + text;
+  return frame;
+}
+
+// A ZIP entry is only a label. Never use its name to open a workspace path.
+function showArchive(dlg, archive, name) {
+  const {entries, truncated, size} = archive;
+  const files = entries.filter(e => !e.dir);
+  const count = n => n + (n === 1 ? " file" : " files");
+  $(".file-location small", dlg).textContent = "ZIP archive · " + fmtSize(size) + (truncated ? "" : " · " + count(files.length));
+  const body = $(".file-content", dlg);
+  const first = entries[0]?.path.split("/")[0];
+  // Skip the redundant wrapper folder in packages such as foo.zip containing foo/…
+  const root = first && first === name.slice(0, -4) && entries.every(e =>
+    e.path.startsWith(first + "/") || (e.dir && e.path === first)) ? first + "/" : "";
+  let prefix = root;
+  body.innerHTML = `<div class="zip-tools">
+      <button type="button" class="icon-btn sm" data-up title="Back" aria-label="Back to parent folder">${ic("back")}</button>
+      <strong aria-live="polite"></strong>
+      <label>${ic("search")}<input type="search" aria-label="Search archive" placeholder="Search files" autocomplete="off" spellcheck="false"></label>
+    </div>
+    ${truncated ? '<p class="zip-note">Partial listing. Download the ZIP for all files.</p>' : ""}
+    <div class="zip-list"></div>`;
+  const list = $(".zip-list", body), up = $("[data-up]", body), heading = $("strong", body), search = $("input", body);
+  function directory() {
+    const folders = new Map(), rows = [];
+    for (const entry of entries) {
+      if (!entry.path.startsWith(prefix)) continue;
+      const tail = entry.path.slice(prefix.length);
+      const folder = tail.split("/")[0];
+      if (!entry.dir && folder === tail) { rows.push(entry); continue; }
+      if (!folders.has(folder)) folders.set(folder, {path: prefix + folder, dir: true, count: 0});
+      if (!entry.dir) folders.get(folder).count++;
+    }
+    const collator = new Intl.Collator(undefined, {numeric:true});
+    const byName = (a, b) => collator.compare(a.path, b.path);
+    return [...folders.values()].sort(byName).concat(rows.sort(byName));
+  }
+  function display() {
+    const query = search.value.trim().toLowerCase();
+    const rows = query ? files.filter(e => e.path.slice(root.length).toLowerCase().includes(query)) : directory();
+    up.hidden = !!query || prefix === root;
+    heading.textContent = query ? count(rows.length) : prefix === root ? "Contents" : base(prefix);
+    heading.title = query ? "" : prefix.slice(0, -1);
+    list.innerHTML = rows.map(row => {
+      const {dir, path} = row;
+      const icon = dir ? "folder" : isImg(path) ? "image" : /\.(patch|diff)$/i.test(path) ? "patchFile"
+        : /\.(md|txt|csv)$/i.test(path) ? "textFile" : /\.(json|[jt]sx?|py|css|html?)$/i.test(path) ? "codeFile" : "file";
+      const parent = query && fileParent(path.slice(root.length));
+      const label = `<span><bdi>${esc(base(path))}</bdi>${parent ? `<small>${esc(parent)}</small>` : ""}</span>`;
+      const info = dir ? (truncated ? "" : count(row.count)) : fmtSize(row.size);
+      const content = `${ic(icon)}${label}<span class="zip-size">${esc(info)}</span>`;
+      return dir ? `<button type="button" class="zip-row" title="${esc(path)}" data-folder="${esc(path)}">${content}${ic("chev")}</button>`
+        : `<div class="zip-row" title="${esc(path)}">${content}</div>`;
+    }).join("") || `<p class="zip-note">${query ? "No matching files" : "No files to show"}</p>`;
+    list.scrollTop = 0;
+  }
+  list.onclick = event => {
+    const folder = event.target.closest("[data-folder]");
+    if (!folder) return;
+    prefix = folder.dataset.folder + "/";
+    display();
+    up.focus({preventScroll:true});
+  };
+  up.onclick = () => {
+    const previous = prefix.slice(0, -1);
+    prefix = previous.slice(0, previous.lastIndexOf("/") + 1);
+    display();
+    $$("[data-folder]", list).find(button => button.dataset.folder === previous)?.focus();
+  };
+  search.oninput = () => {
+    // Keep the search field in place when the result list gets shorter.
+    list.style.height = search.value && files.length ? (list.style.height || Math.max(128, list.offsetHeight) + "px") : "";
+    display();
+  };
+  display();
+}
+
+async function showDownload(dlg, rel) {
+  const name = base(rel), zip = /\.zip$/i.test(name), folder = fileParent(rel) || "Workspace";
+  const url = fsUrl(rel);
+  const body = $(".file-content", dlg), location = $(".file-location", dlg);
+  dlg.classList.add("file-summary");
+  location.insertAdjacentHTML("beforebegin", zip
+    ? `<span class="zip-art" aria-hidden="true">${ic("zipFolder")}${ic("zipFront")}${ic("zipTeeth")}</span>`
+    : ic("file", "file-art"));
+  const type = zip ? "ZIP archive" : name.split(".").pop().toUpperCase() + " file";
+  $("small", location).textContent = type;
+  $("a[download]", dlg).remove();
+  dlg.insertAdjacentHTML("beforeend", `<footer>${ic("folder")}<span title="${esc(folder)}">${esc(folder)}</span>
+    <a class="btn primary" href="${esc(url)}" download>${ic("download")}Download${zip ? " ZIP" : ""}</a></footer>`);
+  if (zip) {
+    try {
+      const archive = await api("/api/fs/archive?path=" + encodeURIComponent(rel), {cache:"no-store"});
+      if (dlg.open) showArchive(dlg, archive, name);
+      return;
+    } catch (error) {
+      if (error.status !== 400) throw error;
+      body.textContent = "The contents of this ZIP can’t be listed. Download it to inspect the archive.";
+    }
+  }
+  const response = await fetch(url, {method:"HEAD", cache:"no-store"});
+  if (!response.ok) throw Object.assign(new Error(), {status:response.status});
+  const bytes = response.headers.get("content-length");
+  if (bytes != null) $("small", location).textContent = type + " · " + fmtSize(Number(bytes));
+  if (!zip) {
+    body.textContent = "Download this file to open it on your device.";
+    if (/^(application\/pdf|audio\/|video\/)/i.test(response.headers.get("content-type") || "")) {
+      body.innerHTML = `<a class="btn ghost sm" href="${esc(url)}" target="_blank" rel="noopener">Open file ${ic("expand")}</a>`;
+    }
+  }
+}
+
+async function openWorkspaceFile(rel, fragment = "") {
+  if (!rel || /[\\\x00-\x1f]/.test(rel) || rel.split("/").some(p => !p || p.startsWith("."))) {
+    toast("Choose a file inside the shared workspace.", true);
+    return;
+  }
+  const url = fsUrl(rel), name = base(rel);
+  const dlg = document.createElement("dialog");
+  dlg.className = "file-preview";
+  dlg.setAttribute("aria-label", name);
+  dlg.innerHTML = `<div class="pn-h"><div class="file-location" tabindex="-1" autofocus><b title="${esc(name)}">${esc(name)}</b><small class="muted" title="${esc(rel)}">${esc(fileParent(rel) || "Workspace")}</small></div>
+    <button class="btn ghost sm hidden" type="button" data-source>Source</button>
+    <a class="icon-btn sm" target="_blank" rel="noopener" title="Open in new tab" aria-label="Open in new tab" href="${esc(filePreviewHash(rel,fragment))}">${ic("expand")}</a>
+    <a class="icon-btn sm" href="${esc(url)}" download title="Download" aria-label="Download">${ic("download")}</a>
+    <button class="icon-btn sm" type="button" data-close title="Close" aria-label="Close">${ic("x")}</button></div>
+    <div class="file-content"><p class="muted">Opening file…</p></div>`;
+  const body = $(".file-content", dlg);
+  $("[data-close]", dlg).onclick = () => dlg.close();
+  dlg.onclose = () => dlg.remove();
+  document.body.append(dlg);
+  dlg.showModal();
+  try {
+    const image = isImg(rel);
+    const text = /\.(?:md|markdown|txt|jsonl?|py|[jt]sx?|toml|ya?ml|sh|log|csv|html?|css|rs|go|c|h|java|rb|xml|sql|ini|conf)$/i.test(rel);
+    if (!image && !text) {
+      if (!name.includes(".")) {
+        const list = await api("/api/fs?path=" + encodeURIComponent(rel));
+        body.innerHTML = list.items.map(item => `<a class="fs-row" data-workspace-link href="${esc(filePreviewHash(rel + "/" + item.name))}">${ic(item.dir ? "folder" : "file")}${esc(item.name)}</a>`).join("") || "<p>Empty folder</p>";
+        $("a[download]", dlg).remove();
+      } else {
+        await showDownload(dlg, rel);
+      }
+      return;
+    }
+    if (image) {
+      const img = new Image();
+      img.alt = name;
+      img.onerror = () => { body.textContent = "Image unavailable in this workspace."; };
+      img.src = url;
+      body.replaceChildren(img);
+      return;
+    }
+    const source = String(await api(url, {cache:"no-store"}));
+    if (!dlg.open) return;
+    const raw = document.createElement("pre");
+    raw.className = "raw";
+    raw.textContent = source;
+    if (/\.html?$/i.test(rel)) {
+      const frame = previewHtml(source, name);
+      const toggle = $("[data-source]", dlg);
+      toggle.classList.remove("hidden");
+      raw.hidden = true;
+      body.replaceChildren(frame, raw);
+      toggle.onclick = () => {
+        frame.hidden = !frame.hidden;
+        raw.hidden = !frame.hidden;
+        toggle.textContent = frame.hidden ? "Preview" : "Source";
+      };
+    } else if (/\.(md|markdown)$/i.test(rel)) {
+      body.innerHTML = '<article class="md">' + md(source.replace(/^---[\s\S]*?\n---\n/, ""), fileParent(rel)) + '</article>';
+      if (fragment) {
+        const slug = s => s.trim().toLowerCase().replace(/[^\p{L}\p{N}_\s-]/gu, "").replace(/\s+/g, "-");
+        $$("h1,h2,h3,h4", body).find(h => slug(h.textContent) === slug(fragment))?.scrollIntoView();
+      }
+    } else body.replaceChildren(raw);
+  } catch (error) {
+    $("a[download]", dlg)?.remove();
+    $("footer", dlg)?.remove();
+    dlg.classList.add("file-summary");
+    body.textContent = error.status === 404 ? "File not found in the workspace: " + rel : "Unable to open this file. Check its path and access.";
+  }
+}
+
 async function previewFile(rel) {
+  if (/\.(?:html?|zip)$/i.test(rel)) return openWorkspaceFile(rel);
   state.panel = "file"; state.taskId = null; $$(".tcard.on").forEach((c) => c.classList.remove("on"));
   const name = base(rel), url = fsUrl(rel), editable = /\.(md|txt)$/i.test(rel);
   let body = `<div class="muted">No preview for this file type.</div>`;
   try {
     if (isImg(rel)) body = `<img src="${url}" alt="">`;
-    else if (/\.md$/i.test(rel)) body = `<div class="md">${md(String(await api(url)).replace(/^---[\s\S]*?\n---\n/, ""))}</div>`;
+    else if (/\.md$/i.test(rel)) body = `<div class="md">${md(String(await api(url)).replace(/^---[\s\S]*?\n---\n/, ""), fileParent(rel))}</div>`;
     else if (/\.(txt|json|jsonl|py|js|ts|toml|ya?ml|sh|log|csv|html|css|rs|go|c|h|java|rb)$/i.test(rel)) { const t = await api(url); body = `<pre class="raw">${esc(typeof t === "string" ? t : JSON.stringify(t, null, 2))}</pre>`; }
   } catch (e) { body = `<div class="muted">${esc(e.message)}</div>`; }
   showPanel(`<div class="pn-h">${ic(isImg(rel) ? "image" : "file")}<b title="${esc(rel)}">${esc(name)}</b>
@@ -1644,6 +2258,183 @@ const taskGroupRefKey = (ref) => JSON.stringify([ref.participant, ref.index, ref
 const chatRequestId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("");
 const taskGroupDraftKey = (id, target) => `aihub.task-draft:${JSON.stringify([id, target])}`;
 const TASK_GROUP_STATE = {...STATE_LABEL, offline: "Offline", unavailable: "Unavailable", changed: "Chat changed", reserved: "Reserved by another task"};
+const followupCli = (s) => s?.kind === "tmux" && ["codex", "agy", "claude"].includes(s.agent);
+// References stay bound to the one ordinary Mac terminal that requested them.
+function originalSession(target, isolated = false) {
+  if (isolated || !followupCli(target) || target.node !== "mac" || target.isolation_id
+      || !state.nodes.some(n => n.name === "mac" && n.original_files === true)) return "";
+  const session = target.session || target.id;
+  return session?.startsWith("tmux:") ? session : "";
+}
+const originalPickerHint = "Attach originals from this Mac · Option-click to upload a copy";
+const originalRecipientHint = "These originals belong to another chat. Switch back or remove them.";
+class LocalOriginal {
+  constructor(ref, session, source = null) {
+    if (!ref || !/^local-[0-9a-f]{32}$/.test(ref.id) || typeof ref.name !== "string" || !ref.name
+        || typeof ref.path !== "string" || !ref.path.startsWith("/") || !Number.isSafeInteger(ref.size)
+        || ref.size < 0 || (source && (source.size !== ref.size || source.name.normalize() !== ref.name.normalize())))
+      throw new Error("Could not verify the selected file.");
+    Object.assign(this, {name: ref.name, size: ref.size, path: ref.path, id: ref.id, session, source});
+  }
+}
+const originalMismatch = (files, session) => files.some(f => f instanceof LocalOriginal && f.session !== session);
+const pendingOriginals = new WeakMap();
+const selectingOriginals = input => pendingOriginals.get(input)?.current() || false;
+
+// Read only the current event. Browsers often hide the full path, especially for screenshots.
+function localHints(files, transfer) {
+  let uriList = "";
+  try { uriList = transfer.getData?.("text/uri-list") || ""; } catch { /* Protected clipboard format. */ }
+  const urls = uriList.split(/\r?\n/).filter(line => line && !line.startsWith("#"));
+  const hints = new Map();
+  files.forEach((file, i) => {
+    let path = file.path;
+    if (!path && urls.length === files.length) {
+      try {
+        const url = new URL(urls[i]);
+        if (url.protocol === "file:" && !url.host && !url.search && !url.hash) path = decodeURIComponent(url.pathname);
+      } catch { /* The browser upload remains available. */ }
+    }
+    if (typeof path !== "string" || !/^\/[^/]/.test(path) || /[\x00-\x1f\x7f]/.test(path)
+        || path.split("/").pop().normalize() !== file.name.normalize()) return;
+    hints.set(i, {path, name: file.name, size: file.size, lastModified: file.lastModified});
+  });
+  return hints;
+}
+
+// Both composers use a native picker, or try to match explicit paths from a paste or drop.
+// The opaque IDs use the ordinary send protocol. Original files never enter the upload queue.
+async function selectAttachments(scope, transfer = null) {
+  if (!scope?.session || !scope.current()) return;
+  const {input, session} = scope;
+  if (selectingOriginals(input)) return toast("Finish choosing the current files first.");
+  const files = transfer && [...transfer.files];
+  const hints = files && localHints(files, transfer);
+  if (files && !hints.size) return scope.add(files);
+  pendingOriginals.set(input, scope);
+  scope.render();
+  const active = () => pendingOriginals.get(input) === scope && scope.current();
+  let selected;
+  try {
+    const result = files ? await post("/api/local-files/match", {session, files: [...hints.values()]})
+      : await post("/api/local-files/pick", {session});
+    if (!active()) return;
+    if (!Array.isArray(result?.files) || (files && result.files.length !== hints.size))
+      throw new Error("Could not verify the selected files.");
+    if (files) {
+      selected = [...files];
+      let index = 0;
+      for (const i of hints.keys()) {
+        const ref = result.files[index++];
+        if (ref) selected[i] = new LocalOriginal(ref, session, files[i]);
+      }
+    } else {
+      selected = result.files.map(ref => new LocalOriginal(ref, session));
+    }
+  } catch (error) {
+    if (!active()) return;
+    if (files) selected = files;
+    else showAttachmentChoices(scope, error.message);
+  } finally {
+    if (pendingOriginals.get(input) === scope) {
+      pendingOriginals.delete(input);
+      if (scope.current()) scope.render();
+    }
+  }
+  if (selected?.length && scope.current()) scope.add(selected);
+}
+
+function followupAttachments(target, isolated) {
+  if (!followupCli(target)) return "";
+  const node = state.nodes.find(n => n.name === target.node);
+  if (!isolated && !target.isolation_id && node?.file_followups === true) return "files";
+  return node?.image_followups === true ? "images" : "";
+}
+const isolatedFileHint = "Ask Claude to request the file, then share it through Review files.";
+const isolatedImageNotice = "Claude receives the original image via this session’s private read_file tool. The filename is hidden from Claude. The upload stays in the shared inbox.";
+function followupIssue(text, references, target, files = [], isolated = false) {
+  if (references) return "Remove references to send while working.";
+  if (/^[!/]/.test(text.trimStart())) return "Wait for the agent to finish before sending commands.";
+  if (!files.length) return "";
+  const attachments = followupAttachments(target, isolated);
+  if (!attachments) return "This agent only accepts text while working.";
+  if (files.some(file => file.workspacePath)) return "Choose files from this device while working.";
+  if (attachments === "images" && files.some(file => !isDesktopImage(file)))
+    return isolated ? isolatedFileHint : "Choose a local PNG, JPEG, WebP, or GIF image.";
+  if (files.some(file => isDesktopImage(file) && file.type && !/^image\/(png|jpeg|webp|gif)$/i.test(file.type)))
+    return "Choose a local PNG, JPEG, WebP, or GIF image.";
+  if (isolated && files.some(file => file.size > 4 * 1024 * 1024))
+    return "Each image for isolated Claude must be 4 MiB or smaller.";
+  return "";
+}
+function followupReceipt(mode, result, agent) {
+  if (agent === "agy") {
+    if (result.delivery === "queued")
+      return mode === "steer" ? "Gemini queued this message for the next turn." : "Queued in Gemini for the next turn.";
+    if (result.delivery === "accepted") return "Gemini cleared the input. Waiting for a chat entry.";
+    if (result.delivery === "recorded")
+      return mode === "steer" ? "Recorded in Gemini. Guidance may take effect after this step." : "Message recorded in Gemini.";
+  }
+  if (agent === "claude") return "Guidance sent to Claude’s queue.";
+  return mode === "queue" ? "Sent to the CLI queue." : "Guidance sent to the CLI.";
+}
+
+// Keep the mode with its draft through short reservations and approval prompts.
+// A changed roster must never turn a correction into an ordinary new request.
+const followupDraftModes = new Map();
+function followupNotice(id) {
+  return `<div id="${id}-note" class="task-group-tools hidden">
+    <span class="small muted grow" role="status"></span>
+    <button type="button" class="btn soft xs hidden">Use new message</button>
+  </div>`;
+}
+function followupChoice(picker, target, modes, hasDraft, idle, disabled) {
+  const current = target && picker.dataset.target === target ? picker.value : "";
+  if (!hasDraft) followupDraftModes.delete(target);
+  const wanted = current || followupDraftModes.get(target);
+  const held = Boolean(target && hasDraft && wanted && !modes.includes(wanted));
+  const selected = held || modes.includes(wanted) ? wanted : modes[0] || "";
+  if (hasDraft && target && selected) followupDraftModes.set(target, selected);
+  picker.dataset.target = modes.length ? target : "";
+  picker.toggleAttribute("data-held", held);
+  const note = $("#" + picker.id + "-note");
+  note.classList.toggle("hidden", !held);
+  if (held) {
+    const button = $("button", note);
+    const choice = selected === "queue" ? "Queued draft" : "Guidance draft";
+    $("span", note).textContent = idle ? choice + " saved. The agent is now idle."
+      : modes.length ? "Queue unavailable. Choose Steer to guide this turn." : choice + " saved. Sending is temporarily unavailable.";
+    button.classList.toggle("hidden", !idle);
+    button.disabled = disabled;
+    button.onclick = () => {
+      followupDraftModes.delete(target);
+      picker.dataset.target = "";
+      picker.dispatchEvent(new Event("change"));
+    };
+  }
+  return {selected, held};
+}
+function followupRow(id) {
+  return `<div class="task-group-tools hidden">
+    <select id="${id}" aria-label="Message delivery" style="flex: none"></select>
+    <span class="small muted grow"></span>
+  </div>${followupNotice(id)}`;
+}
+function renderFollowup(picker, source, target, disabled, issue, hasDraft, idle) {
+  const modes = ["steer", "queue"].filter(mode => source?.state === "busy" && Array.isArray(source.followups)
+    && source.followups.includes(mode));
+  picker.parentElement.classList.toggle("hidden", !modes.length);
+  const {selected, held} = followupChoice(picker, target, modes, hasDraft, idle, disabled);
+  if (!modes.length) return "";
+  const claude = (source.agent || source.session?.agent) === "claude";
+  const options = (held ? `<option value="${selected}" disabled>${selected === "queue" ? "Queue" : "Steer"}</option>` : "")
+    + modes.map(mode => `<option value="${mode}">${claude ? "Queue guidance" : mode === "queue" ? "Queue" : "Steer"}</option>`).join("");
+  renderTaskMemberOptions(picker, options, selected);
+  picker.disabled = disabled || (!held && modes.length === 1);
+  picker.nextElementSibling.textContent = issue || (claude ? "Claude reads guidance after the current step." : selected === "queue" ? "Send after this turn." : "Guide this turn. May wait for the current step.");
+  return held ? "" : selected;
+}
+const chosenFollowup = (picker) => picker.parentElement.classList.contains("hidden") ? "" : picker.value;
 function taskGroupRecord(id) {
   if (!taskGroups.has(id)) {
     let target = "";
@@ -1692,7 +2483,7 @@ function renderTaskReferenceChips(element, refs, disabled) {
   element.classList.toggle("hidden", !refs.length);
 }
 function taskMemberOption(member, disabled = false) {
-  const label = [member.label || agentInfo(member).label, member.node, TASK_GROUP_STATE[member.state]].filter(Boolean).join(" · ");
+  const label = [member.label || agentInfo(member).label, member.role, member.isolation_id && "Isolated", member.node, TASK_GROUP_STATE[member.state]].filter(Boolean).join(" · ");
   return `<option value="${esc(member.id)}" ${disabled ? "disabled" : ""}>${esc(label)}</option>`;
 }
 function renderTaskMemberOptions(picker, options, selected) {
@@ -1710,6 +2501,7 @@ function taskGroupMarkup() {
       <button type="button" id="tq-search" class="btn ghost sm">${ic("search")}Search replies</button>
     </div>
     <div id="tq-refs" class="task-group-refs hidden" aria-label="Selected reply references"></div>
+    ${followupRow("tq-followup")}
     <div class="task-group-send">
       <input type="text" id="tq-message" aria-label="Message the selected agent" placeholder="Message the selected agent…" autocomplete="off" enterkeyhint="send" disabled>
       <button type="submit" id="tq-send" class="btn primary sm" disabled>${ic("send2")}Send</button>
@@ -1725,23 +2517,35 @@ function renderTaskGroup(id, group = taskGroupRecord(id)) {
   if (!taskGroupCurrent(id)) return;
   const selected = taskGroupParticipant(group);
   const targets = $("#tq-target"), input = $("#tq-message"), draft = taskGroupDraft(id, group);
+  $("#tq-summary").textContent = group.sending ? "Sending…" : draft.held || draft.error ? "Check delivery"
+    : draft.text || draft.refs.length ? "Draft" : "";
+  if (!$("#t-quick").open) return;
   const options = group.participants?.length ? group.participants.map((participant) => taskMemberOption(participant)).join("")
     : `<option value="">${group.loading ? "Loading chats…" : "Choose an agent chat"}</option>`;
   renderTaskMemberOptions(targets, options, group.target);
   const changing = group.sending || group.recovering;
   targets.disabled = changing || !group.participants?.length;
   $("#tq-add").disabled = changing || group.participants === null;
-  $("#tq-search").disabled = changing || !selected || group.participants.length < 2;
   const online = selected && !["offline", "unavailable", "changed"].includes(selected.state);
-  const blocked = selected && ["busy", "attention", "reserved"].includes(selected.state);
   const delivery = selected?.delivery, unknown = draft.held || delivery?.state === "unknown";
+  const issue = followupIssue(draft.text, draft.refs.length);
+  const picker = $("#tq-followup");
+  const mode = renderFollowup(picker, followupCli(selected) ? selected : null, selected && "quick:" + id + ":" + selected.id,
+    changing || Boolean(group.translating || delivery) || unknown, issue, Boolean(draft.text), selected?.state === "idle");
+  const blocked = picker.hasAttribute("data-held") || selected &&
+    (["starting", "attention", "reserved"].includes(selected.state) || (selected.state === "busy" && !mode));
+  $("#tq-search").disabled = changing || !selected || !!selected.isolation_id || group.participants.length < 2 || Boolean(mode);
   const context = $("#tq-context");
   context.checked = draft.quickContext;
+  context.parentElement.classList.toggle("hidden", Boolean(mode || selected?.isolation_id));
   context.disabled = !selected || changing || Boolean(group.translating || delivery) || unknown;
   if (input.value !== draft.text) input.value = draft.text;
   input.disabled = !selected;
   input.readOnly = group.sending;
-  $("#tq-send").disabled = !online || blocked || changing || Boolean(group.translating) || Boolean(delivery) || unknown || !draft.text.trim();
+  const send = $("#tq-send");
+  send.innerHTML = ic("send2") + (mode === "steer" ? "Steer" : mode === "queue" ? "Queue" : "Send");
+  send.disabled = !online || blocked || changing || Boolean(group.translating) || Boolean(delivery) || unknown
+    || !draft.text.trim() || Boolean(mode && (issue || group.error));
   const recoverable = unknown && online && delivery?.state !== "pending";
   $("#tq-recover").classList.toggle("hidden", !recoverable);
   $("#tq-recover").disabled = changing;
@@ -1770,11 +2574,18 @@ function loadTaskGroup(id) {
   }).catch((error) => { if (revision === group.revision) group.error = error.message; }).finally(() => {
     group.loading = null;
     renderTaskGroup(id, group);
-    if (state.sessionTaskId === id && state.cur) {
+    if (state.sessionTaskId === id && state.cur && revision === group.revision && !group.error) {
       if (state.taskTimeline?.taskId === id) {
-        state.taskTimeline.history.setParticipants(group.participants || []);
-        renderDesktopComposer();
-      } else if (taskChatChanged()) location.hash = taskDetailHash(id);
+        if (state.taskTimeline.hash !== location.hash) return;
+        const member = resolveTaskMember(group.participants, state.cur.node, state.cur.id, state.sessionTaskMemberId);
+        if (!member) return returnToTask(id);
+        if (taskMemberHistoryOnly(member)) return location.replace(taskPageHash(id));
+        if (!taskMemberMatches(member, state.cur)) chooseTaskRecipient(member, true);
+        else {
+          state.taskTimeline.history.setParticipants(group.participants);
+          renderDesktopComposer();
+        }
+      } else if (taskChatChanged()) returnToTask(id);
       else renderDesktopComposer();
     }
     if (revision !== group.revision && (taskGroupCurrent(id) || state.sessionTaskId === id)) loadTaskGroup(id);
@@ -1785,6 +2596,7 @@ function bindTaskGroup(t) {
   const form = $("#t-quick-chat");
   if (!form) return;
   const id = t.id, group = taskGroupRecord(id);
+  $("#tq-followup").onchange = () => renderTaskGroup(id, group);
   $("#tq-target").onchange = (event) => {
     selectTaskGroupChat(id, group, event.target.value);
     renderTaskGroup(id, group);
@@ -1823,6 +2635,7 @@ function bindTaskGroup(t) {
     event.preventDefault();
     if ($("#tq-send").disabled || group.sending) return;
     const target = group.target, draft = taskGroupDraft(id, group);
+    const mode = chosenFollowup($("#tq-followup"));
     const text = draft.text, references = draft.refs.map((item) => item.ref), includeContext = draft.quickContext;
     let outgoing = text, retryKey = null;
     const participant = taskGroupParticipant(group), key = taskGroupTranslationKey(participant);
@@ -1855,6 +2668,11 @@ function bindTaskGroup(t) {
         return;
       }
     }
+    if (mode !== chosenFollowup($("#tq-followup"))) return;
+    if (taskGroupParticipant(group)?.isolation_id && (references.length || includeContext))
+      return toast("Remove references before sending to an isolated agent.", true);
+    const issue = mode && followupIssue(outgoing, references.length);
+    if (issue) return toast(issue, true);
     const requestId = chatRequestId();
     group.sending = true;
     draft.held = true;
@@ -1864,10 +2682,12 @@ function bindTaskGroup(t) {
     renderTaskGroup(id, group);
     try {
       const result = await post(taskGroupPath(id, "chat-message"), {
-        participant: target, text: outgoing, references, request_id: requestId, include_task_context: includeContext,
+        participant: target, text: outgoing, request_id: requestId,
+        ...(mode ? {followup: mode} : {references, include_task_context: includeContext}),
       });
-      if (result.ok !== true) throw new Error("Could not confirm that the message was sent.");
-      Object.assign(draft, {text: "", refs: [], held: false, requestId: "", quickContext: false, notice: "Sent.", error: false});
+      if (result.ok !== true || (mode && result.followup !== mode)) throw new Error("Could not confirm that the message was sent.");
+      Object.assign(draft, {text: "", refs: [], held: false, requestId: "", quickContext: false,
+        notice: mode ? followupReceipt(mode, result, participant.agent) : "Sent.", error: false});
     } catch (error) {
       draft.held = error.delivery !== "not_attempted";
       if (!draft.held) {
@@ -1884,7 +2704,12 @@ function bindTaskGroup(t) {
       loadTaskGroup(id);
     }
   };
-  if (group.participants === null && !group.error) loadTaskGroup(id);
+  const quick = $("#t-quick");
+  quick.ontoggle = () => {
+    if (!quick.isConnected || !quick.open) return;
+    renderTaskGroup(id, group);
+    loadTaskGroup(id);
+  };
   renderTaskGroup(id, group);
 }
 async function acknowledgeTaskGroupDelivery(id, group) {
@@ -1927,7 +2752,12 @@ async function acknowledgeTaskGroupDelivery(id, group) {
 function renderTaskPanel() {
   const t = state.tasks.find((x) => x.id === state.taskId);
   if (!t) return closePanel();
-  const scroll = $("#panel").scrollTop;
+  const previous = $("#panel [data-panel-task]");
+  const same = previous?.dataset.panelTask === t.id && previous.dataset.epoch === String(state.taskPanelEpoch);
+  const scroll = same ? $("#panel").scrollTop : 0;
+  const expanded = id => same && $(id, previous)?.open ? "open" : "";
+  const metadata = [t.priority === "high" ? "High priority" : t.priority === "low" ? "Low priority" : "",
+    t.due && `Due ${t.due}`, t.tags.length && `${t.tags.length} tag${t.tags.length === 1 ? "" : "s"}`].filter(Boolean).join(" · ");
   const done = t.checklist.filter((c) => c.done).length, n = t.checklist.length, pct = n ? Math.round(done / n * 100) : 0;
   const acceptance = t.acceptance || [], source = acceptanceSourceLabel(t);
   const passed = acceptance.filter((criterion) => criterion.state === "pass").length;
@@ -1946,21 +2776,14 @@ function renderTaskPanel() {
   showPanel(`<div class="pn-h">${ic("tasks")}<b>Task Detail</b>
     <button type="button" class="icon-btn sm" id="pn-resize" aria-controls="panel"></button>
     <button type="button" class="icon-btn sm" id="pn-x" aria-label="Close task detail">${ic("x")}</button></div>
-  <div class="pn-b">
+  <div class="pn-b" data-panel-task="${esc(t.id)}" data-epoch="${state.taskPanelEpoch}">
     <div><textarea class="pn-title" id="t-title" rows="1">${esc(t.title)}</textarea>
       <div class="pn-row" style="margin-top:8px"><span class="idchip">#${esc(t.id)}</span>
       <select class="stsel ${t.status}" id="t-status">${STATUS.map(([k, l]) => `<option value="${k}" ${k === t.status ? "selected" : ""}>${l}</option>`).join("")}</select>
       <select class="stsel" id="t-proj" title="Project — moves the task file" style="background-color:var(--bg-2)">${[["", "General"], ...state.projects.map((p) => [p.slug, p.title])].map(([v, l]) => `<option value="${esc(v)}" ${v === (t.project || "") ? "selected" : ""}>${esc(l)}</option>`).join("")}</select></div></div>
     ${taskBanner(t)}
-    ${t.status === "in_progress" ? taskGroupMarkup() : ""}
-    <div class="props">
-      <div class="prop"><span>Chat</span><button type="button" class="pbtn" id="t-assign" aria-label="Choose task chat" title="${esc(sessionHint || "Choose task chat")}" ${unavailable ? "disabled" : ""}>${sess || t.assignee ? avatar(sess || t.assignee, "xs") : ic("user")}<span>${esc(sessionName)}</span>${ic("down")}</button></div>
-      <div class="prop"><span>Priority</span><select id="t-prio">${["low", "medium", "high"].map((p) => `<option value="${p}" ${p === t.priority ? "selected" : ""}>${p[0].toUpperCase() + p.slice(1)}</option>`).join("")}</select></div>
-      <div class="prop"><span>Due date</span><input type="date" id="t-due" value="${esc(t.due)}"></div>
-    </div>
-    <div class="pn-sec"><span class="lbl2">Tags</span><div class="tags">${t.tags.map((g, i) => `<span class="tag">${esc(g)}<button data-rmtag="${i}" aria-label="Remove">${ic("x")}</button></span>`).join("")}<button class="tagadd" id="t-addtag">+ Add tag</button></div></div>
     <div class="pn-sec"><h4>Description</h4>${state.editingDesc ? `<textarea class="desc-ed" id="t-desc">${esc(t.description)}</textarea>`
-      : `<div class="desc" id="t-desc-v">${t.description ? `<div class="md">${md(t.description)}</div>` : `<span class="muted">Add a description…</span>`}</div>`}</div>
+      : `<div class="desc" id="t-desc-v">${t.description ? `<div class="md">${md(t.description, taskFileDir(t))}</div>` : `<span class="muted">Add a description…</span>`}</div>`}</div>
     ${t.status === "in_progress" && t.review_feedback ? `<div class="pn-sec" id="t-review-feedback"><h4>Changes requested</h4><div class="review-feedback">${esc(t.review_feedback)}</div></div>` : ""}
     <div class="pn-sec"><h4>Done when <span class="muted">(${passed}/${acceptance.length} ${source ? "passed · " + source : "verified"})</span></h4>
       <div class="acc">${acceptance.map((a, i) => {
@@ -1975,9 +2798,26 @@ function renderTaskPanel() {
       ${n ? `<div class="prog"><div class="bar"><span style="width:${pct}%"></span></div><b>${pct}%</b></div>` : ""}
       <div class="cl">${t.checklist.map((c, i) => `<div class="cli ${c.done ? "done" : ""}"><button class="chk ${c.done ? "on" : ""}" data-ck="${i}">${ic("check")}</button><span>${esc(c.text)}</span><button class="icon-btn" data-rmck="${i}" title="Remove">${ic("x")}</button></div>`).join("")}</div>
       <div class="cladd">${ic("plus")}<input id="t-newck" placeholder="Add an item"></div></div>
-    <div class="pn-sec"><h4>Handoff History</h4><div class="hist">${hist.length ? hist.map((h) => `<div class="hi" data-preview="${esc(h.rel)}" style="cursor:pointer"><span class="pair">${avatar(h.from, "sm")}${ic("right", "arrow")}${avatar(h.to, "sm")}</span>
+    <div class="task-extras">
+      <details id="t-properties" ${expanded("#t-properties")}>
+        <summary>${ic("settings")}Task properties<small>${esc(metadata)}</small>${ic("down")}</summary>
+        <div class="task-fields">
+          <div class="props">
+            <div class="prop"><span>Chat</span><button type="button" class="pbtn" id="t-assign" aria-label="Choose task chat" title="${esc(sessionHint || "Choose task chat")}" ${unavailable ? "disabled" : ""}>${sess || t.assignee ? avatar(sess || t.assignee, "xs") : ic("user")}<span>${esc(sessionName)}</span>${ic("down")}</button></div>
+            <div class="prop"><span>Priority</span><select id="t-prio">${["low", "medium", "high"].map((p) => `<option value="${p}" ${p === t.priority ? "selected" : ""}>${p[0].toUpperCase() + p.slice(1)}</option>`).join("")}</select></div>
+            <div class="prop"><span>Due date</span><input type="date" id="t-due" value="${esc(t.due)}"></div>
+          </div>
+          <div class="pn-sec"><span class="lbl2">Tags</span><div class="tags">${t.tags.map((g, i) => `<span class="tag">${esc(g)}<button data-rmtag="${i}" aria-label="Remove">${ic("x")}</button></span>`).join("")}<button class="tagadd" id="t-addtag">+ Add tag</button></div></div>
+        </div>
+      </details>
+      ${t.status === "in_progress" ? `<details id="t-quick" ${expanded("#t-quick")}>
+        <summary>${ic("chat")}Quick message<small id="tq-summary"></small>${ic("down")}</summary>
+        ${taskGroupMarkup()}
+      </details>` : ""}
+    </div>
+    <div class="pn-sec"><h4>Saved Handoff Notes</h4><div class="hist">${hist.length ? hist.map((h) => `<div class="hi" data-preview="${esc(h.rel)}" style="cursor:pointer"><span class="pair">${avatar(h.from, "sm")}${ic("right", "arrow")}${avatar(h.to, "sm")}</span>
       <div class="txt"><div><b>${esc(agentInfo(h.from).label)} → ${esc(agentInfo(h.to).label)}</b></div><small>${esc(h.note || h.title || "")}</small></div><span class="t">${ago(h.mtime, " ago")}</span></div>`).join("")
-      : `<span class="muted small">No handoffs for this task yet.</span>`}</div></div>
+      : `<span class="muted small">No saved notes. <a href="#handoffs">View agent exchanges</a></span>`}</div></div>
     <div class="pn-foot">${sess && t.status === "in_progress" ? `<a class="btn soft sm" id="t-open-chat" href="${sessHash(sess.node, sess.id, t.id)}">${ic("chat")}Open task chat</a>`
       : sess && !isHumanPause(t) ? `<a class="btn soft sm" href="${sessHash(sess.node, sess.id)}">${avatar(sess, "xs")} Open ${esc(sessionName)}</a>` : ""}
       ${canReopen ? `<button type="button" class="btn ghost sm" id="t-reopen-chat" ${reopening || (t.phase && !isHumanPause(t)) ? "disabled" : ""}>${ic("restore")}${reopening ? "Reopening…" : "Reopen on Windows"}</button>` : ""}
@@ -2051,11 +2891,11 @@ function renderTaskGroupAgents() {
   if (!choice) return;
   const options = $("#tqa-options"), query = $("#tqa-filter").value.trim().toLowerCase();
   const linked = (choice.group.participants || []).map((participant) => ({node: participant.node, id: participant.session}));
-  const candidates = agentsRunning().filter((s) => ((s.kind === "tmux" && ["claude", "codex"].includes(s.agent))
+  const candidates = agentsRunning().filter((s) => ((s.kind === "tmux" && CLI_CHATS.has(s.agent))
     || (s.kind === "gui" && s.native_chat && s.conversation_id))
-    && !linked.some((participant) => sameS(participant, s)));
+    && !s.isolation_id && !linked.some((participant) => sameS(participant, s)));
   const entries = candidates.map((s) => {
-    const option = sessionChoice(s), waiting = s.kind === "tmux" && !s.transcript;
+    const option = sessionChoice(s), waiting = waitingForChat(s);
     return {...option, sub: waiting ? option.sub + " · Waiting for a verified chat" : option.sub,
       value: JSON.stringify([s.node, s.id]), disabled: choice.pending || waiting};
   });
@@ -2231,7 +3071,275 @@ function sessionsForProject(project) {
 }
 
 const sessionNodes = (project = false) => state.nodes.filter((n) => n.tmux && n.presets.length && (!project || n.workspace));
-let newProject = null;
+function nodeOptions(node, preset) { return state.nodes.find((n) => n.name === node)?.agent_options?.[preset]; }
+// Keep open forms intact on unrelated hub changes. Detached rows release their listeners automatically.
+const modelMenus = new WeakMap();
+function watchModelOptions(row, node, preset, update, request = true) {
+  const machine = state.nodes.find(n => n.name === node);
+  const initial = nodeOptions(node, preset);
+  const agent = initial?.agent || preset;
+  let last = JSON.stringify(initial);
+  const active = () => row.isConnected && modelMenus.get(row) === sync
+    && row.closest("dialog[open], .tp-member[open]") && !row.closest("[data-pane].hidden");
+  const sync = () => {
+    if (!active()) return;
+    const opts = nodeOptions(node, preset);
+    const next = JSON.stringify(opts);
+    if (!opts || next === last) return;
+    last = next;
+    update(opts);
+  };
+  modelMenus.set(row, sync);
+  $("[data-model-stale]", row)?.remove();
+  if (!request || !row.isConnected || !preset || machine?.model_refresh !== true || !CLI_CHATS.has(agent)) return;
+  // Only opening or switching the form probes the CLI. The normal hub poll just reconciles its cache.
+  const stale = () => {
+    if (!active()) return;
+    const note = document.createElement("small");
+    note.dataset.modelStale = "";
+    note.setAttribute("role", "status");
+    note.className = "muted";
+    note.textContent = agent === "agy" && !nodeOptions(node, preset)?.models?.length
+      ? "Couldn’t load models. You can still use the default."
+      : "Couldn’t refresh models. Showing saved choices.";
+    ($(".tp-field", row) || row).append(note);
+    row.classList.remove("hidden");
+  };
+  post(`/api/nodes/${encodeURIComponent(node)}/agent-options/${encodeURIComponent(preset)}/refresh`, {}).then(result => {
+    if (!active()) return;
+    const opts = result?.options;
+    if (result?.stale || !Array.isArray(opts?.models) || (opts.agent && opts.agent !== agent)) return stale();
+    // Keep last tied to /nodes. A poll that began before this request may still carry the old catalog.
+    if (JSON.stringify(opts) !== last || result.raw_options) update(opts, result.raw_options);
+  }, stale);
+}
+// The switch shows the effective value. Keep the override separate so an inherited
+// preference follows future changes, including when the CLI defaults to Fast.
+function bindFastMode(row, opts, current, setup) {
+  let box = $(".fast-mode", row);
+  if (opts.agent !== "codex" || !Array.isArray(opts.fast_models)) {
+    box?.remove();
+    return;
+  }
+  if (!box) {
+    box = document.createElement("div");
+    box.className = "fast-mode";
+    box.innerHTML = `<label><input type="checkbox" role="switch" aria-label="Fast mode">
+      <span>Fast <small class="muted"></small><small class="muted fast-hint"></small></span></label>
+      <button type="button" class="fast-reset">Use default</button>`;
+    row.append(box);
+  }
+  const toggle = $("input", box), reset = $("button", box);
+  if (current) toggle.dataset.override = String(current.fast ?? "");
+  const update = () => {
+    const value = toggle.dataset.override, inherit = !value;
+    const fallback = setup ? opts.cli_default_fast ?? opts.default_fast : opts.default_fast;
+    toggle.checked = !toggle.disabled && (inherit ? fallback : value === "true");
+    const source = setup ? "CLI default" : "default";
+    $("small", box).textContent = toggle.disabled ? "" :
+      `· ${toggle.checked ? "On" : "Off"}${inherit ? " (" + source + ")" : ""}`;
+    $(".fast-hint", box).textContent = toggle.disabled ? "Unavailable for this model" : "Faster replies may use more quota.";
+    reset.classList.toggle("hidden", toggle.disabled || inherit);
+    reset.title = `Use ${source} (${fallback ? "on" : "off"})`;
+  };
+  toggle.onchange = () => { toggle.dataset.override = String(toggle.checked); update(); };
+  reset.onclick = () => {
+    toggle.dataset.override = "";
+    update();
+    toggle.focus();
+    box.dispatchEvent(new Event("change", {bubbles: true}));
+  };
+  return (model) => {
+    toggle.disabled = !opts.fast_models.includes(model);
+    update();
+  };
+}
+function fastOption(row) {
+  const toggle = $(".fast-mode input", row);
+  if (!toggle) return {};
+  return { fast: toggle.disabled || !toggle.dataset.override ? null : toggle.checked };
+}
+function bindModelOptions(row, model, effort, opts, current, setup = false) {
+  // With no initial data, refresh just the choices, keeping compatible unsaved selections.
+  const chosenModel = current ? current.model : model?.value;
+  const chosenEffort = current ? current.effort : effort?.value;
+  const fill = (select, placeholder, values, value, label) => {
+    select.replaceChildren(new Option(placeholder, ""),
+      ...[...new Set(values)].map((v) => new Option(label(v), v, false, v === value)));
+  };
+  if (model) {
+    const models = (opts.models || []).filter(Boolean);
+    if (chosenModel) models.push(chosenModel); // A current or unsaved model may have left the catalog.
+    const label = (v) => modelLabel(v, opts);
+    const placeholder = opts.default_model ? `Default (${label(opts.default_model)})`
+      : label("") || (setup ? "Agent's default model" : "Machine default");
+    fill(model, placeholder, models, chosenModel, label);
+    for (const option of model.options) option.title = option.value || opts.default_model || "";
+  }
+  const fast = bindFastMode(row, opts, current, setup);
+  const allLevels = [...(opts.efforts || [])];
+  if (!opts.efforts_by_model && current?.effort) allLevels.push(current.effort);
+  const update = (value) => {
+    const id = model?.value || opts.default_model || "";
+    fast?.(id);
+    if (!effort) return;
+    const supported = opts.efforts_by_model?.[id];
+    const levels = Array.isArray(supported) ? supported : allLevels;
+    const fallback = levels.includes(opts.default_effort) ? opts.default_effort : opts.recommended_efforts?.[id];
+    const placeholder = levels.includes(fallback) ? `Default (${effortLabel(fallback)})`
+      : setup ? "Default effort" : "Machine default";
+    fill(effort, placeholder, levels, value, effortLabel);
+    effort.disabled = !levels.length;
+  };
+  update(chosenEffort);
+  if (model) model.onchange = () => update(effort?.value);
+}
+function fillSessionOptions(row, prefix, node, preset, current = {}) {
+  const field = (key, label) => `<label class="tp-field"><span>${label}</span><select id="${prefix}-${key}"></select></label>`;
+  const draw = (opts, initial) => {
+    const model = $(`#${prefix}-model`, row), effort = $(`#${prefix}-effort`, row);
+    const hasModel = Boolean(opts?.models?.length || (opts && (initial ? initial.model : model?.value)));
+    const hasEffort = Boolean(opts?.efforts?.length);
+    if (hasModel !== Boolean(model)) {
+      if (hasModel) row.insertAdjacentHTML("afterbegin", field("model", "Model"));
+      else model.parentElement.remove();
+    }
+    if (hasEffort !== Boolean(effort)) {
+      if (hasEffort) row.insertAdjacentHTML("beforeend", field("effort", "Effort"));
+      else effort.parentElement.remove();
+    }
+    bindModelOptions(row, $(`#${prefix}-model`, row), $(`#${prefix}-effort`, row), opts || {}, initial);
+    row.classList.toggle("hidden", !row.childElementCount);
+  };
+  if (current) {
+    const cached = nodeOptions(node, preset);
+    draw(cached || (current.model && {agent: current.agent, models: [current.model], efforts: current.effort ? [current.effort] : []}), current);
+  }
+  watchModelOptions(row, node, preset, opts => draw(opts));
+}
+// Pick a native conversation, never a terminal by its display name.
+function historyPicker(root, go, task = false) {
+  root.classList.add("resume-picker");
+  root.innerHTML = `<label class="field"><span class="resume-head">Conversation<small class="muted hidden">All folders</small></span>
+    <input type="search" placeholder="Search by title, task or folder…" maxlength="200" autocomplete="off"></label>
+    <div class="resume-rows" role="radiogroup" aria-label="Existing conversations"></div>
+    <div class="resume-status small muted" role="status"></div>
+    <button type="button" class="btn ghost sm hidden">Load more</button>
+    <small class="muted resume-hint"></small>`;
+  const input = $("input", root), list = $(".resume-rows", root), status = $("[role=status]", root), more = $("button", root);
+  let node, agent, project, allFolders, offset, revision = 0, delay, controller;
+  const selection = () => $("input:checked", list)?._chat;
+  const sync = () => {
+    const h = selection();
+    go.disabled = !h;
+    go.textContent = task ? (h?.running ? "Add chat" : "Resume & add") : (h?.running ? "Open chat" : "Resume");
+    $(".resume-hint", root).textContent = h?.external
+      ? (task ? "Adding this chat shares its history with this task. No message is sent." :
+                "Opens in the original folder as an AIHub session. No message is sent.")
+      : (task ? "Adds the original chat to this task. No task brief or message is sent." :
+                "Keeps the original folder and settings. No message is sent.");
+  };
+  const error = message => { status.classList.add("err"); status.textContent = message; };
+  function stop() {
+    ++revision;
+    clearTimeout(delay);
+    controller?.abort();
+  }
+  function row(h) {
+    const taskTitle = h.task && state.tasks.find(t => t.id === h.task)?.title;
+    const title = h.title || taskTitle || (h.external ? "Untitled chat" : histTitle(h)) || "Untitled chat";
+    const subtitle = [h.task, taskTitle && taskTitle !== title ? taskTitle : "", h.external ? "" : projTitle(h.project)].filter(Boolean);
+    const folder = allFolders && h.cwd ? runningFolder(h) : "";
+    if (folder && !subtitle.includes(folder)) subtitle.push(folder.length > 44 ? "…" + folder.slice(-43) : folder);
+    const shortId = h.conversation.split(":").pop().slice(-8);
+    const el = document.createElement("label");
+    el.className = "tp-pick-row resume-choice";
+    el.title = [title, h.cwd, h.conversation].filter(Boolean).join("\n");
+    el.innerHTML = `<input type="radio" name="resume-chat"><span class="resume-info">
+        <b>${esc(title)}</b><span>${esc(subtitle.join(" · "))}</span></span>
+      <span class="resume-meta">${h.running ? `<strong>Running ${esc(String(h.running).replace(/^tmux:/, ""))}</strong>` :
+        `<span>${esc(ago(h.mtime, " ago"))}</span>`}<code>${esc(shortId)}</code></span>`;
+    $("input", el)._chat = h;
+    return el;
+  }
+  async function load() {
+    const request = ++revision;
+    controller = new AbortController();
+    const params = new URLSearchParams({node, agent, resumable: 1, q: input.value.trim(), limit: 40, offset});
+    if (allFolders) params.set("scope", "all");
+    else if (project != null) params.set("project", project);
+    more.disabled = true;
+    status.classList.remove("err");
+    status.textContent = "Loading chats…";
+    try {
+      const results = await api("/api/history?" + params, {cache:"no-store", signal:controller.signal});
+      if (request !== revision || !root.isConnected) return;
+      const seen = new Set($$("input", list).map(el => el._chat.conversation));
+      for (const h of results) {
+        if (h.isolation_id || h.agent !== agent || h.node !== node || h.node_online === false || !h.path ||
+            !h.conversation?.startsWith(agent + ":") || (!h.resumable && !h.running) || seen.has(h.conversation)) continue;
+        seen.add(h.conversation);
+        list.append(row(h));
+      }
+      if (!offset) list.scrollTop = 0;
+      offset += results.length;
+      status.textContent = list.childElementCount ? "" : input.value.trim() ? "No matching chats." :
+        allFolders ? `No ${AGENTS[agent]?.label || agent} CLI chats to resume. Check that the original folder still exists.` :
+        project ? "No chats to resume in this project." : "No project or task chats to resume for this agent.";
+      more.classList.toggle("hidden", results.length < 40);
+      more.textContent = "Load more";
+    } catch (e) {
+      if (request !== revision) return;
+      error(e.message);
+      more.classList.remove("hidden");
+      more.textContent = "Retry";
+    } finally {
+      if (request === revision) more.disabled = false;
+    }
+  }
+  function reset(wait) {
+    stop();
+    offset = 0;
+    list.replaceChildren();
+    more.classList.add("hidden");
+    status.classList.remove("err");
+    status.textContent = "";
+    sync();
+    if (!CLI_CHATS.has(agent)) {
+      status.textContent = "Choose Codex, Gemini or Claude Code to resume a chat.";
+      return;
+    }
+    if (wait) delay = setTimeout(load, 220);
+    else load();
+  }
+  input.oninput = () => reset(true);
+  input.onkeydown = e => {
+    if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); reset(false); }
+  };
+  list.onchange = () => { status.textContent = ""; sync(); };
+  more.onclick = load;
+  return {
+    start(machine, preset, slug) {
+      node = machine;
+      agent = nodeOptions(node, preset)?.agent || preset;
+      allFolders = state.nodes.find(n => n.name === node)?.resume_all_folders === true;
+      $(".resume-head small", root).classList.toggle("hidden", !allFolders);
+      project = slug;
+      input.value = "";
+      reset(false);
+    },
+    selection, stop, sync, error,
+  };
+}
+
+async function resumeExisting(h) {
+  const session = await post(`/api/nodes/${encodeURIComponent(h.node)}/resume`, {path:h.path, conversation:h.conversation});
+  if (session.node !== h.node || !session.id || (session.agent && session.agent !== h.agent)) {
+    throw new Error("The original chat could not be verified. Refresh the list and try again.");
+  }
+  return session;
+}
+
 function openProjectSession(slug) {
   const project = state.projects.find((p) => p.slug === slug);
   if (project) openNew(null, null, project.rel, project);
@@ -2240,30 +3348,92 @@ function openNew(nodeName, preset, rel, project = null) {
   const nodes = sessionNodes(Boolean(project));
   if (project && !nodes.length) return toast("No connected machine can start sessions in the shared project folder.", true);
   if (!nodes.length) return toast("No connected machine has tmux and agent presets.", true);
-  newProject = project;
-  $("#new-title").textContent = project ? `New session in ${project.title}` : "Start an agent";
+  const dlg = $("#dlg-new"), form = $("form", dlg), go = $("button[value=ok]", dlg), modes = $("#new-mode");
+  const existing = $("#new-history"), picker = historyPicker(existing, go);
+  const options = $("#new-opts"), presets = $("#new-preset");
+  const isolation = isolationOption($("#new-isolation"), project?.slug);
+  let resuming = false, optionsFor = "";
+  modes.innerHTML = `<button type="button" data-mode="new" class="on" aria-pressed="true">${ic("plus")}Start new</button>
+    <button type="button" data-mode="resume" aria-pressed="false">${ic("clock")}Resume existing</button>`;
+  const configure = (p, restore = false) => {
+    const machine = $("#new-node").dataset.v;
+    isolation.configure(machine, p, !resuming);
+    existing.classList.toggle("hidden", !resuming);
+    $("#new-fields").classList.toggle("hidden", resuming);
+    if (resuming) {
+      modelMenus.delete(options);
+      picker.start(machine, p, project?.slug);
+    } else {
+      picker.stop();
+      go.textContent = "Start";
+      go.disabled = false;
+      const key = JSON.stringify([machine, p]);
+      fillSessionOptions(options, "new", machine, p, restore && optionsFor === key ? null : {});
+      optionsFor = key;
+    }
+  };
+  modes.onclick = e => {
+    const b = e.target.closest("button");
+    if (!b || b.classList.contains("on")) return;
+    resuming = b.dataset.mode === "resume";
+    for (const item of $$("button", modes)) {
+      item.classList.toggle("on", item === b);
+      item.setAttribute("aria-pressed", String(item === b));
+    }
+    configure(presets.dataset.v, true);
+  };
+  dlg.oncancel = e => { if (form.inert) e.preventDefault(); };
+  form.onsubmit = async e => {
+    if (!resuming || e.submitter?.value === "cancel") return;
+    e.preventDefault();
+    const h = picker.selection();
+    if (go.disabled || form.inert || !h || e.submitter !== go) return;
+    picker.stop();
+    form.inert = true;
+    go.disabled = true;
+    go.textContent = h.running ? "Opening…" : "Resuming…";
+    try {
+      const s = await resumeExisting(h);
+      dlg.close();
+      await refresh();
+      location.hash = sessHash(s.node, s.id);
+    } catch (err) {
+      if (dlg.open) { picker.error(err.message); picker.sync(); }
+      else toast(err.message, true);
+    } finally { form.inert = false; }
+  };
+  $("#new-title").textContent = project ? `Start an agent in ${project.title}` : "Start an agent";
   $("#new-cwd").readOnly = Boolean(project);
   const pick = (name) => {
     const n = nodes.find((x) => x.name === name) || nodes[0];
-    choices($("#new-preset"), n.presets.map((p) => ({ value: p, label: AGENTS[p]?.label || p, sub: p, icon: avatar(p, "sm") })), preset && n.presets.includes(preset) ? preset : n.presets[0]);
+    const selected = preset && n.presets.includes(preset) ? preset : n.presets[0];
+    choices($("#new-preset"), n.presets.map((p) => ({ value: p, label: AGENTS[p]?.label || p, sub: p, icon: avatar(p, "sm") })), selected, configure);
+    configure(selected);
     $("#new-hint").textContent = n.workspace ? `Shared workspace on ${n.name}: ${n.workspace}` : `Path on ${n.name}. Default: home folder.`;
     $("#new-cwd").value = rel ? joinPath(n, rel) : "";
     $("#new-cwd").placeholder = n.workspace ? joinPath(n, "projects/…") : "~/project";
   };
   const first = nodes.find((x) => x.name === nodeName)?.name || nodes[0].name;
   choices($("#new-node"), nodes.map(nodeChoice), first, pick); pick(first);
-  $("#dlg-new").returnValue = "";
-  $("#dlg-new").showModal();
+  dlg.returnValue = "";
+  dlg.onclose = async () => {
+    picker.stop();
+    modes.replaceChildren();
+    existing.replaceChildren();
+    modelMenus.delete(options);
+    if (resuming || dlg.returnValue !== "ok") return;
+    try {
+      const destination = isolation.checked() ? {project: isolation.project(), isolated: true}
+        : project ? { project: project.slug } : { cwd: $("#new-cwd").value };
+      const s = await post("/api/launch", { node: $("#new-node").dataset.v, preset: $("#new-preset").dataset.v, ...destination,
+        model: $("#new-model")?.value || "", effort: $("#new-effort")?.value || "", ...fastOption($("#new-opts")),
+        prompt: $("#new-prompt").value });
+      $("#new-prompt").value = ""; toast(`Started ${AGENTS[s.agent]?.label || s.agent} on ${s.node}`);
+      await refresh(); location.hash = sessHash(s.node, s.id);
+    } catch (e) { toast(e.message, true); }
+  };
+  dlg.showModal();
 }
-$("#dlg-new").onclose = async () => {
-  if ($("#dlg-new").returnValue !== "ok") return;
-  try {
-    const destination = newProject ? { project: newProject.slug } : { cwd: $("#new-cwd").value };
-    const s = await post("/api/launch", { node: $("#new-node").dataset.v, preset: $("#new-preset").dataset.v, ...destination, prompt: $("#new-prompt").value });
-    $("#new-prompt").value = ""; toast(`Started ${AGENTS[s.agent]?.label || s.agent} on ${s.node}`);
-    await refresh(); location.hash = sessHash(s.node, s.id);
-  } catch (e) { toast(e.message, true); }
-};
 
 const sessionTransport = (s) => s.kind === "gui" ? "Desktop" : "tmux";
 function sessionSubtitle(s) {
@@ -2271,7 +3441,10 @@ function sessionSubtitle(s) {
   return [agent, sessionTransport(s), s.node, STATE_LABEL[sessState(s)], s.cwd].filter(Boolean).join(" · ");
 }
 function sessionChoice(s) {
-  return {label: s.name || s.id, sub: sessionSubtitle(s), icon: avatar(s, "sm")};
+  if (s.kind !== "tmux") return {label: s.name || s.id, sub: sessionSubtitle(s), icon: avatar(s, "sm")};
+  const label = [runningName(s), runningTaskLabel(s) || s.name].filter(Boolean).join(" · ");
+  const sub = [s.node, STATE_LABEL[sessState(s)], runningModel(s), ago(s.activity, " ago"), runningFolder(s)].filter(Boolean).join(" · ");
+  return {label, sub, icon: avatar(s, "sm")};
 }
 
 const taskSessionDialog = $("#dlg-task-session");
@@ -2339,7 +3512,7 @@ function renderTaskConversations(change) {
     updateTaskSessionControls();
   });
   taskSessionStatus.textContent = filtered.length ? ""
-    : change.options.length ? "No matching chats." : "No resumable Claude Code or Codex chats found on connected tmux nodes.";
+    : change.options.length ? "No matching chats." : "No resumable Claude Code, Codex, or Gemini chats found on connected tmux nodes.";
   updateTaskSessionControls();
 }
 async function openTaskSession(task) {
@@ -2357,13 +3530,13 @@ async function openTaskSession(task) {
   try {
     const history = await api("/api/history?limit=120");
     if (taskSessionChange !== change || !taskSessionDialog.open) return;
-    const chats = history.filter((h) => ["claude", "codex"].includes(h.agent)
+    const chats = history.filter((h) => !h.isolation_id && CLI_CHATS.has(h.agent)
       && h.conversation?.startsWith(h.agent + ":") && (h.running || h.resumable));
     chats.sort((a, b) => Number(Boolean(b.running)) - Number(Boolean(a.running)));
     change.options = chats.map((h) => {
       const label = histTitle(h);
       const group = h.running ? "Loaded" : "Not loaded";
-      const sub = [agentInfo(h.agent).label, h.node, h.cwd].filter(Boolean).join(" · ");
+      const sub = [agentInfo(h.agent).label, h.running && String(h.running).replace(/^tmux:/, ""), h.node, h.cwd].filter(Boolean).join(" · ");
       return {label, sub, group, value: conversationKey(h.node, h.conversation),
         icon: avatar(h.agent, "sm"), search: [label, sub, group].join(" ").toLowerCase()};
     });
@@ -2450,7 +3623,7 @@ taskSessionDialog?.querySelector("form").addEventListener("submit", async (event
 
 function agentTargets(node, exclude, forRun = false) {
   const n = state.nodes.find((x) => x.name === node);
-  return agentsRunning().filter((s) => s.node === node && !sameS(s, exclude))
+  return agentsRunning().filter((s) => !s.isolation_id && s.node === node && !sameS(s, exclude))
     .map((s) => ({
       ...sessionChoice(s), value: "s:" + s.id,
       group: forRun ? "Existing sessions" : "", disabled: forRun && sessState(s) !== "idle",
@@ -2693,22 +3866,48 @@ $("#dlg-project").onclose = async () => {
 
 let editPath = null;
 async function openEditor(rel, isNew) {
+  const dlg = $("#dlg-edit");
+  let body = "# Title\n\nWhat agents should know.\n";
+  if (!isNew) {
+    try { body = String(await api(fsUrl(rel))); }
+    catch (e) { return toast(e.message, true); }
+  }
   editPath = rel;
-  $("#ed-title").textContent = isNew ? "New memory note" : `Edit ${base(rel)}`;
-  $("#ed-name").classList.toggle("hidden", !isNew); $("#ed-name").value = "";
-  $("#ed-text").value = isNew ? "# Title\n\nWhat agents should know.\n" : String(await api(fsUrl(rel)).catch(() => ""));
-  $("#dlg-edit").showModal();
+  $("#ed-title").textContent = isNew ? "New shared memory note" : `Edit ${base(rel)}`;
+  $("#ed-name").classList.toggle("hidden", !isNew);
+  $("#ed-name").value = "";
+  $("#ed-text").value = body;
+  $("#ed-share").hidden = !isNew;
+  $("#ed-error").hidden = true;
+  dlg.returnValue = "";
+  dlg.showModal();
 }
-$("#dlg-edit").onclose = async () => {
-  if ($("#dlg-edit").returnValue !== "ok") return;
+$("#dlg-edit form").onsubmit = async e => {
+  if (e.submitter?.value !== "ok") return;
+  e.preventDefault();
+  const save = e.submitter;
+  if (save.disabled) return;
   let rel = editPath;
-  if (rel.endsWith("/")) {
-    const n = $("#ed-name").value.trim().replace(/[^\w.\- ]+/g, "").replace(/\s+/g, "-");
-    if (!n) return toast("Give the note a file name.", true);
+  const create = rel.endsWith("/");
+  const error = $("#ed-error");
+  error.hidden = true;
+  const report = message => { error.textContent = message; error.hidden = false; };
+  if (create) {
+    const n = $("#ed-name").value.trim().replace(/\s+/g, "-");
+    if (!/^[\p{L}\p{N}_-][\p{L}\p{N}\p{M}_.-]{0,119}$/u.test(n)) return report("Use letters, numbers, spaces, dashes or underscores for the note name.");
     rel += /\.(md|txt)$/i.test(n) ? n : n + ".md";
   }
-  try { await api(fsUrl(rel), { method: "PUT", body: $("#ed-text").value }); toast(`Saved ${rel}`); await refresh(); if (state.route === "memory") renderView(); previewFile(rel); }
-  catch (e) { toast(e.message, true); }
+  const headers = create ? {"If-None-Match":"*"} : {};
+  save.disabled = true;
+  try {
+    await api(fsUrl(rel), {method:"PUT", headers, body:$("#ed-text").value});
+    $("#dlg-edit").close();
+    toast(`Saved ${rel}`);
+    await refresh();
+    if (state.route === "memory") renderView();
+    previewFile(rel);
+  } catch (err) { report(err.message); }
+  finally { save.disabled = false; }
 };
 
 /* ---------- agent session ---------- */
@@ -2740,9 +3939,12 @@ const usesDesktopComposer = () => state.cur?.kind === "gui"
   && (state.tab === "tui" || state.tab === "chatgpt" || Boolean(desktopConversationId(state.cur)));
 const canAttachDesktopImages = () => readsNativeConversation() && state.cur?.desktop_image_upload === true
   && Boolean(nativeBinding(state.cur)) && !state.nativeChatInvalid;
-const canAttachFiles = () => Boolean(state.cur && !usesDesktopComposer()
+const canAttachFiles = () => chosenFollowup(sessionFollowup) ? !!followupAttachments(state.cur, sessionIsolation())
+  : Boolean(state.cur && !sessionIsolation() && !usesDesktopComposer()
   && (canAttachDesktopImages() || !(state.cur.kind === "gui" && (readsNativeConversation() || sessionTaskMember()))));
-const canChooseWorkspaceFiles = () => canAttachFiles() && hasTerminal(state.cur);
+const sessionImagesOnly = () => chosenFollowup(sessionFollowup)
+  ? followupAttachments(state.cur, sessionIsolation()) === "images" : canAttachDesktopImages();
+const canChooseWorkspaceFiles = () => canAttachFiles() && !chosenFollowup(sessionFollowup) && hasTerminal(state.cur);
 const desktopImageName = /\.(png|jpe?g|webp|gif)$/i;
 const desktopImageAccept = "image/png,image/jpeg,image/webp,image/gif,.png,.jpg,.jpeg,.webp,.gif";
 const isDesktopImage = (file) => !file.workspacePath && desktopImageName.test(file.name);
@@ -3250,12 +4452,15 @@ $("#desktop-tui-submit").onclick = () => {
   updateDesktopDraft(view, "submit", view.review);
 };
 
-function openSession(s, taskContextChanged) {
+const terminalInput = terminalKeyboard();
+function openSession(s, taskContextChanged, terminal = false) {
   const changed = !sameS(state.cur, s) || state.cur.native_chat !== s.native_chat
     || nativeBinding(state.cur) !== nativeBinding(s) || taskContextChanged;
   state.cur = s;
   if (sessionTaskMember()) mountTaskTimeline();
   if (changed) {
+    terminalInput.reset();
+    resetChatReader($("#chat"));
     clearDesktopTui();
     Object.assign(state, { lastKey: "", read: null, keysOn: false, msgs: null, first: 0, total: 0, hasMore: false, loadingEarlier: null,
       scrHash: "", screenText: "", tab: "", sessionReadView: "", nativeChatReady: false, nativeChatInvalid: false,
@@ -3270,7 +4475,6 @@ function openSession(s, taskContextChanged) {
   $("#s-avatar").innerHTML = state.taskTimeline ? ic("tasks") : a.i ? ic(a.i) : esc(a.letter);
   renderMeta(null);
   $("#btn-kill").classList.toggle("hidden", s.kind !== "tmux");
-  $("#btn-handoff").classList.toggle("hidden", state.sessionTaskExplicitMember);
   if (changed) {
     const saved = savedSessionTab(s);
     const requested = chatgptLaunchHash === location.hash && hasChatgptView(s);
@@ -3278,19 +4482,22 @@ function openSession(s, taskContextChanged) {
     chatgptLaunchHash = null;
     reloadSessionHash = null;
     const boundChat = s.native_chat === true && nativeBinding(s);
-    const tab = sessionTask(s) ? "chat" : requested ? "chatgpt" : canShowSessionTab(s, saved) ? saved
+    const tab = terminal ? "screen" : sessionTask(s) ? "chat" : requested ? "chatgpt" : canShowSessionTab(s, saved) ? saved
       : boundChat ? "chat" : hasChatgptView(s) ? "chatgpt" : hasDesktopTerminal(s) ? "tui" : "chat";
     setTab(tab, false, restored && usesNativeDesktop(s, tab));
   } else syncSessionTabs(s);
   renderTerminalKeys();
   poll(changed);
-  if (changed && state.tab !== "tui" && !usesNativeDesktop(s) && matchMedia("(min-width: 901px)").matches) $("#input").focus();
+  if (changed && state.tab !== "tui" && state.tab !== "screen" && !usesNativeDesktop(s) && matchMedia("(min-width: 901px)").matches) $("#input").focus();
 }
 function renderMeta(r) {
   const s = state.cur, node = state.nodes.find((n) => n.name === s.node);
+  const isolated = sessionIsolation();
+  $("#btn-handoff").classList.toggle("hidden", state.sessionTaskExplicitMember || !!isolated);
+  renderIsolationBar($("#s-isolation"), isolated ? [isolated] : []);
   const context = sessionTask(s);
   const task = context || state.tasks.find((t) => t.assignee_session === s.id && t.assignee_node === s.node && t.status !== "done");
-  const title = context?.title || agentInfo(s).label;
+  const title = context?.title || runningName(s);
   $("#s-title").textContent = title;
   $("#s-title").title = title;
   $("#back").setAttribute("aria-label", context ? "Back to Task Detail" : "Back");
@@ -3300,6 +4507,9 @@ function renderMeta(r) {
     parts.push(`<span class="m">${ic("tasks")}${esc(context.id)}</span>`);
   } else {
     if (r?.title && (!context || r.title !== title)) parts.push(`<span class="m ttl" title="${esc(r.title)}">${esc(r.title)}</span>`);
+    const model = r?.session?.model || r?.model || s.model;
+    if (model) parts.push(`<span class="m ttl model" title="${esc(model)}">${esc(modelLabel(model))}</span>`);
+    if (r?.session?.fast_active === true) parts.push('<span class="m">Fast</span>');
     parts.push(`<span class="m">${ic(osIcon(node?.os))}${esc(s.node)}</span>`);
     if (task) parts.push(`<span class="m">${ic("tasks")}${esc(task.id)}</span>`);
     if (s.cwd) parts.push(`<span class="m path" title="${esc(s.cwd)}">${esc(s.cwd)}</span>`);
@@ -3338,7 +4548,8 @@ function renderSessionTaskAgents() {
   $("#s-task-recipient").classList.toggle("hidden", !task || state.tab !== "chat" || memberCount < 2);
   const scope = sessionTaskDraft();
   const context = $("#s-task-context");
-  context.parentElement.classList.toggle("hidden", !scope || state.tab !== "chat");
+  const guiding = Boolean(chosenFollowup(sessionFollowup));
+  context.parentElement.classList.toggle("hidden", !scope || !!scope.member.isolation_id || state.tab !== "chat" || guiding);
   context.checked = scope?.draft.composerContext === true;
   context.disabled = !scope || Boolean(composerSending || composerTranslating || scope.draft.held || scope.member.delivery);
   const members = task && taskGroups.get(task.id)?.participants;
@@ -3353,8 +4564,8 @@ function renderSessionTaskAgents() {
   const avatar = $("#s-task-recipient-avatar"), markup = scope ? taskAgentAvatar(scope.member, "xs") : "";
   if (avatar.dataset.markup !== markup) { avatar.innerHTML = markup; avatar.dataset.markup = markup; }
   $("#s-task-rename").disabled = !scope;
-  $("#s-task-search").classList.toggle("hidden", !scope || (members?.length || 0) < 2 || state.tab !== "chat");
-  $("#s-task-search").disabled = Boolean(composerSending);
+  $("#s-task-search").classList.toggle("hidden", !scope || !!scope.member.isolation_id || (members?.length || 0) < 2 || state.tab !== "chat");
+  $("#s-task-search").disabled = Boolean(composerSending || guiding);
   renderTaskReferenceChips($("#s-task-ref-chips"), scope && state.tab === "chat" ? scope.draft.refs : [], Boolean(composerSending));
 }
 $("#s-task-agent").onchange = (event) => {
@@ -3367,14 +4578,13 @@ $("#s-task-context").onchange = (event) => {
   scope.draft.composerContext = event.target.checked;
   saveTaskGroupDraft(scope.task.id, scope.member.id, scope.draft);
 };
-function chooseTaskRecipient(member) {
+function chooseTaskRecipient(member, resumed = false) {
   const task = sessionTask();
   if (!task) return;
   if (attachmentDialog.open) attachmentDialog.close();
   if (desktopTuiView) clearDesktopTui();
   ++translationTabRevision;
-  state.sessionTaskMemberId = member.id;
-  state.sessionTaskExplicitMember = true;
+  selectSessionMember(task.id, member);
   state.cur = taskMemberSession(member);
   state.read = null;
   state.nativeChatReady = false;
@@ -3384,14 +4594,16 @@ function chooseTaskRecipient(member) {
   state.taskChatReady = false;
   state.screenText = "";
   state.scrHash = "";
+  state.msgs = null;
+  state.lastKey = "";
   state.keysOn = false;
   $("#screen").textContent = "";
-  LS.set(taskRecipientKey(task.id), member.id);
   mountTaskTimeline();
+  state.taskTimeline.history.setParticipants(taskGroupRecord(task.id).participants);
   $("#s-avatar").style.setProperty("--c", "#4764ca");
   $("#s-avatar").innerHTML = ic("tasks");
   $("#btn-kill").classList.toggle("hidden", !hasTerminal(state.cur));
-  if (state.tab !== "chat") setTab("chat");
+  if (!resumed && state.tab !== "chat") setTab("chat");
   syncSessionTabs(state.cur);
   renderTaskTimeline(state.taskTimeline, state.taskTimeline.history.snapshot());
   poll();
@@ -3446,7 +4658,7 @@ $("#s-task-ref-chips").onclick = (event) => {
   if (!button || !scope || composerSending) return;
   scope.draft.refs.splice(Number(button.dataset.tqRemove), 1);
   saveTaskGroupDraft(scope.task.id, scope.member.id, scope.draft);
-  renderSessionTaskAgents();
+  renderDesktopComposer();
   $("#s-task-search").focus();
 };
 function taskChatChanged() {
@@ -3455,7 +4667,7 @@ function taskChatChanged() {
   if (!task || (!state.sessionTaskExplicitMember && (task.assignee_conversation || "") !== state.taskChatConversation)) return true;
   if (state.sessionTaskMemberId) {
     const member = sessionTaskMember();
-    return !member || member.state === "changed";
+    return !member || member.state === "changed" || taskMemberHistoryOnly(member);
   }
   return false;
 }
@@ -3486,7 +4698,14 @@ async function pollTaskTimeline(timeline) {
   const snapshot = await timeline.history.poll();
   if (activeTaskTimeline() !== timeline) return false;
   renderTaskTimeline(timeline, snapshot);
+  if (snapshot.sources.some(source => source.error)) loadTaskGroup(timeline.taskId);
   return state.taskChatReady;
+}
+// Antigravity can switch chats within an existing pane via /new or /resume.
+// Never combine pages belonging to different native conversations.
+function geminiLogChanged(session, result) {
+  return session.agent === "agy" && state.read && (state.read.transcript !== result.transcript
+    || state.read.messages_revision !== result.messages_revision);
 }
 async function poll(first) {
   clearTimeout(state.poll);
@@ -3495,13 +4714,14 @@ async function poll(first) {
   const timeline = activeTaskTimeline();
   if (timeline) return pollTaskTimeline(timeline);
   if (taskChatChanged()) {
-    location.hash = taskDetailHash(state.sessionTaskId);
+    if (!pendingTaskRestart(sessionTaskMember())) returnToTask(state.sessionTaskId);
     return false;
   }
   const scope = taskChatParams(s), task = scope.has("task_id"), taskConversation = namedTaskChat(s)?.assignee_conversation || "";
   const native = readsNativeConversation(s), view = native ? "conversation" : "", binding = nativeBinding(s);
   if (native && (state.nativeChatInvalid || !binding)) { invalidateNativeChat(); return false; }
   if (state.sessionReadView !== view) {
+    resetChatReader($("#chat"));
     Object.assign(state, {sessionReadView: view, msgs: null, first: 0, total: 0, hasMore: false, loadingEarlier: null, lastKey: "",
       nativeChatReady: false, nativeChatError: ""});
     $("#chat").innerHTML = "";
@@ -3520,6 +4740,13 @@ async function poll(first) {
     if (state.msgs) q.set("since", state.total);
     const r = await api(sid(s) + "?" + q);
     if (!current()) return false;
+    if (geminiLogChanged(s, r)) {
+      resetChatReader($("#chat"));
+      Object.assign(state, {msgs: null, first: 0, total: 0, hasMore: false, loadingEarlier: null, lastKey: "", read: null});
+      $("#chat").replaceChildren();
+      if (r.transcript && Number(q.get("since")) > 0) return poll(true);
+    }
+    if (s.agent === "agy") s.transcript = r.transcript;
     if (native && r.session?.conversation_id !== binding) { invalidateNativeChat(); return false; }
     if (native) { state.nativeChatReady = true; state.nativeChatError = ""; }
     if (task) { state.taskChatError = ""; state.taskChatReady = true; }
@@ -3527,6 +4754,10 @@ async function poll(first) {
     if (r.state) state.states[k] = r.state;
     if (prev !== r.state) renderChrome();
     if (r.messages) {
+      if (s.agent === "agy" && !s.isolation_id) {
+        const append = state.msgs && r.first === state.total;
+        r.gemini_work = mergeGeminiWork(append ? state.read?.gemini_work : [], r, append ? state.first : r.first);
+      }
       if (state.msgs && r.first === state.total) state.msgs.push(...r.messages);
       else { state.msgs = r.messages; state.first = r.first; state.hasMore = r.has_more; }
       state.total = r.total;
@@ -3537,6 +4768,13 @@ async function poll(first) {
     readConfirmed = true;
   } catch (e) {
     if (!current()) return false;
+    if (s.agent === "agy" && state.read?.state === "busy") {
+      // Keep the verified transcript, but don't present a stale preview as live.
+      state.read = {...state.read, draft:"", activity:""};
+      $(".live-turn", $("#chat"))?.remove();
+      $(".gw-live", $("#chat"))?.classList.remove("gw-live");
+      state.lastKey = "";
+    }
     if (native) {
       state.nativeChatReady = false;
       state.nativeChatError = e.message;
@@ -3546,11 +4784,13 @@ async function poll(first) {
       state.taskChatReady = false;
       state.taskChatError = e.message;
       renderDesktopComposer();
+      if (state.sessionTaskMemberId) loadTaskGroup(state.sessionTaskId);
     }
     if (first && !state.tab) setTab("chat");
     if (first) toast(e.message, true);
   }
-  if (current()) state.poll = setTimeout(poll, document.hidden ? 8000 : 1800);
+  const liveReply = readConfirmed && state.tab === "chat" && s.agent === "agy" && state.read?.state === "busy";
+  if (current()) state.poll = setTimeout(poll, document.hidden ? 8000 : liveReply ? 550 : 1800);
   return readConfirmed;
 }
 function invalidateNativeChat() {
@@ -3567,11 +4807,18 @@ function renderTerminalKeys() {
   const tmux = hasTerminal(state.cur);
   const terminal = tmux && state.tab === "screen";
   const attention = tmux && state.read?.state === "attention";
-  const visible = tmux && (terminal || state.keysOn || attention);
+  const review = attention && state.cur.agent === "agy" && !terminal;
+  const visible = tmux && !review && (terminal || state.keysOn || attention);
   const keys = $("#keys"), toggle = $("#btn-keys");
+  $("#terminal-focus").hidden = !terminal;
   keys.classList.toggle("hidden", !visible);
+  const permissions = $("#codex-permissions");
+  const canOpen = terminal && state.sessionTaskMemberId && state.cur.agent === "codex" &&
+    state.nodes.some(n => n.name === state.cur.node && n.codex_command_requests === true);
+  permissions.classList.toggle("hidden", !canOpen);
+  permissions.disabled = !canOpen || state.read?.state !== "idle" || !!permissions.dataset.opening;
   keys.classList.toggle("attention", attention);
-  toggle.classList.toggle("hidden", !tmux || terminal);
+  toggle.classList.toggle("hidden", !tmux || terminal || review);
   toggle.classList.toggle("on", visible);
   toggle.setAttribute("aria-expanded", String(visible));
 }
@@ -3723,24 +4970,208 @@ $("#chat-translation-original").onclick = () => {
   refreshChatTranslationDisplay();
 };
 
+// Native user-message indices anchor these disclosures. Never insert tool events
+// into the messages used for translation, selection, history cursors or approvals.
+function geminiWorkBody(work) {
+  const status = (value) => {
+    const kind = ["done", "failed", "in_progress", "running", "pending"].includes(value) ? value : "unknown";
+    const label = {done:"Done", failed:"Failed", in_progress:"In progress", running:"Running", pending:"Pending", unknown:"Status unknown"}[kind];
+    return `<span class="gw-state ${kind}" role="img" aria-label="${label}" title="${label}">${kind === "done" ? ic("check") : kind === "failed" ? ic("x") : ""}</span>`;
+  };
+  const steps = work.steps || [], actions = work.actions || [];
+  const plan = steps.length ? `<ol class="gw-plan" aria-label="Plan">${steps.map(step =>
+    `<li>${status(step.status)}<span>${esc(step.title)}</span></li>`).join("")}</ol>` : "";
+  const rows = actions.map(item => {
+    const stamp = taskTimelineTime(item.ts);
+    const time = stamp === null ? "" : new Date(stamp).toTimeString().slice(0,8);
+    const code = Number.isSafeInteger(item.exit_code) ? `<small>exit ${item.exit_code}</small>` : "";
+    return `<li>${status(item.status)}<div>${esc(item.label)}${item.detail ? ` <code>${esc(item.detail)}</code>` : ""}${code}</div><time>${time}</time></li>`;
+  }).join("");
+  const limit = actions.length < work.count ? `Last ${actions.length} of ${work.count}` : "Actions";
+  const secs = Math.floor(work.elapsed_s);
+  const elapsed = !Number.isFinite(secs) || secs < 0 ? "" : `${secs >= 60 ? Math.floor(secs / 60) + "m " : ""}${secs % 60}s`;
+  return `${plan}<div class="gw-caption">${esc(limit)}<span title="From the request to the last recorded action">${elapsed}</span></div>
+    <ol class="gw-actions" aria-label="Tool calls">${rows}</ol>`;
+}
+
+function updateGeminiWork(chat, records, member, live = false) {
+  const owner = member?.id || "";
+  const slots = $$("[data-work-at]", chat).filter(el => el.dataset.workOwner === owner);
+  const turns = new Map((Array.isArray(records) ? records : []).map(row => [row.at, row]));
+  let active = false;
+  for (const slot of slots) {
+    const work = turns.get(Number(slot.dataset.workAt));
+    if (!work || !Number.isSafeInteger(work.count) || !work.count) {
+      if (slot.firstChild) slot.replaceChildren();
+      continue;
+    }
+    const key = "gemini:" + work.id;
+    let card = slot.firstElementChild;
+    if (!card || card.dataset.k !== key) {
+      slot.innerHTML = '<details class="tools gemini-work"><summary></summary><div class="gw-body"></div></details>';
+      card = slot.firstElementChild;
+      card.dataset.k = key;
+      card.open = state.openTools.has(key);
+    }
+    active = live && slot === slots.at(-1);
+    card.classList.toggle("gw-live", active);
+    const signature = JSON.stringify([work, member?.handle]);
+    if (card.workSnapshot === signature) continue;
+    card.workSnapshot = signature;
+    const steps = work.steps || [], last = work.actions?.at(-1);
+    const done = steps.filter(step => step.status === "done").length;
+    const current = steps.find(step => step.status === "in_progress")?.title;
+    const preview = current || [last?.label, last?.detail].filter(Boolean).join(" ");
+    const title = member?.handle || "Gemini";
+    $("summary", card).innerHTML = `${ic("chev","chev")}${ic("gemini")}
+      <b>${esc(title)}</b>${steps.length ? `<span>${done}/${steps.length} steps</span>` : ""}
+      <span>${work.count} tool call${work.count === 1 ? "" : "s"}</span>
+      ${work.failed ? `<span class="gw-failed">${esc(work.failed)} failed</span>` : ""}
+      <span class="last">${esc(preview)}</span>`;
+    // Avoid materializing hundreds of closed turns. On live updates keep the
+    // disclosure itself, its keyboard focus and the reader's action-list position.
+    const fill = () => {
+      if (!card.open) return;
+      const body = $(".gw-body", card), old = $(".gw-actions", body);
+      const top = old && old.scrollHeight - old.scrollTop > old.clientHeight + 8 ? old.scrollTop : null;
+      body.innerHTML = geminiWorkBody(work);
+      const list = $(".gw-actions", body);
+      list.scrollTop = top ?? list.scrollHeight;
+    };
+    card.ontoggle = fill;
+    fill();
+  }
+  return active;
+}
+
+// A transient, text-only row. Never add this to history, translations, references or Markdown.
+function liveTurn(avatar, member) {
+  const owner = member ? ` data-live-member="${esc(member.id)}"` : "";
+  return `<div class="turn assistant live-turn"${owner}>${avatar}<div class="body">
+    <div class="live-heading">${member ? `<b>${esc(member.handle)}</b>` : ""}<span>Live</span></div>
+    <div class="live-activity" role="status"></div><div class="md reply-draft" aria-busy="true" hidden></div></div></div>`;
+}
+function updateLiveTurn(row, page, last, hasWork = false) {
+  const draft = typeof page.draft === "string" && !(last?.role === "assistant" && last.text === page.draft)
+    ? page.draft : "";
+  row.classList.toggle("hidden", hasWork && !draft);
+  const activity = hasWork ? "" : (typeof page.activity === "string" && page.activity) || (draft ? "" : "Working…");
+  for (const [selector, text] of [[".live-activity", activity], [".reply-draft", draft]]) {
+    const el = $(selector, row);
+    if (el.textContent !== text) el.textContent = text;
+    if (el.hidden !== !text) el.hidden = !text;
+  }
+}
+
+// Hold drafts in memory only. Redraws by other agents must not discard a
+// selection or turn a pending response back into an enabled button.
+const questionDrafts = new Map();
+const pendingQuestions = new Set();
+function geminiQuestion(page, member = null, taskId = "") {
+  const q = page?.question, m = member || state.cur, hash = page?.screen_hash;
+  if (!q || page.state !== "attention" || m?.agent !== "agy" || m.kind !== "tmux"
+      || m.isolation_id || page.saved || !/^[a-f0-9]{12}$/.test(hash)
+      || page.session?.id !== (member ? m.session : m.id) || !q.choices?.length) return "";
+  const url = member ? sid({node:m.node, id:m.session}) + "/keys?" + new URLSearchParams({task_id:taskId, participant:m.id})
+    : taskChatUrl(m, "/keys");
+  const conversation = page.session.conversation;
+  let draft = questionDrafts.get(url);
+  if (!draft || draft.hash !== hash || draft.conversation !== conversation) {
+    const checked = q.choices.map(o => o.checked);
+    draft = {hash, conversation, checked, note:"", locked:q.read_only || !conversation?.startsWith("agy:")};
+    questionDrafts.set(url, draft);
+    if (questionDrafts.size > 80) questionDrafts.delete(questionDrafts.keys().next().value);
+  }
+  const direct = !member || (state.sessionTaskMemberId === m.id && activeTaskTimeline());
+  const terminal = direct ? '<button class="btn ghost sm" type="button" data-review-terminal>'
+    : '<a href="' + sessHash(m.node, m.session, taskId, m.id) + '&tab=screen">';
+  const zh = hasHanText(q.prompt), count = q.number + "/" + q.total;
+  const submit = q.number < q.total ? (zh ? "下一题" : "Next") : (zh ? "提交选择" : "Submit");
+  const writeIn = q.write_in ? (zh ? "自填答案请打开终端" : "Use Terminal to write in an answer") : "";
+  return `<section class="tp-approval tp-question" data-route="${esc(url)}" data-hash="${esc(hash)}">
+    <div class="tp-ask-head">${taskAgentAvatar(m)}<strong>${esc(member ? m.handle || m.label : "Gemini")}</strong>
+      <span>${zh ? "多选" : "Select multiple"} · ${esc(count)}</span>
+      ${terminal}${ic("terminal")}${zh ? "终端" : "Terminal"}${direct ? "</button>" : "</a>"}</div>
+    <fieldset><legend class="tp-ask-prompt">${esc(q.prompt)}</legend>
+      ${q.choices.map((o,i) => `<label><input type="checkbox" ${draft.checked[i] ? "checked" : ""}>
+        <span>${esc(o.text)}</span></label>`).join("")}
+    </fieldset>
+    <div class="tp-ask-decide"><span role="status">${esc(draft.note ||
+      (draft.locked ? (zh ? "请在终端核对并提交" : "Review in Terminal") : writeIn))}</span>
+      <button type="button" class="btn primary sm" data-question-submit disabled>${submit}</button></div>
+  </section>`;
+}
+
+function bindGeminiQuestions(chat) {
+  for (const card of $$(".tp-question", chat)) {
+    const {route, hash} = card.dataset, draft = questionDrafts.get(route);
+    if (!draft || draft.hash !== hash) continue;
+    const current = () => card.isConnected && questionDrafts.get(route) === draft;
+    const button = $("[data-question-submit]", card), boxes = $$("input", card);
+    const update = () => {
+      const disabled = draft.locked || pendingQuestions.has(route);
+      $("fieldset", card).disabled = disabled;
+      button.disabled = disabled || !draft.checked.some(Boolean);
+      if (draft.note) $("[role=status]", card).textContent = draft.note;
+    };
+    boxes.forEach((box, i) => box.onchange = () => {
+      if (!current() || draft.locked) return;
+      draft.checked[i] = box.checked;
+      update();
+    });
+    update();
+    button.onclick = async () => {
+      if (!current() || button.disabled || draft.locked || pendingQuestions.has(route)) return;
+      const selection = draft.checked.flatMap((on, i) => on ? [i + 1] : []);
+      if (!selection.length) return;
+      const zh = hasHanText(button.textContent);
+      pendingQuestions.add(route);
+      draft.locked = true;
+      draft.note = zh ? "正在核对选项…" : "Checking selection…";
+      update();
+      try {
+        const body = {screen_hash:hash, selection};
+        if (!route.includes("participant=")) body.conversation = draft.conversation;
+        const result = await post(route, body);
+        if (!result?.ok) throw new Error("Unconfirmed");
+        draft.note = zh ? "已发送选择" : "Selection sent";
+      } catch {
+        draft.note = zh ? "未确认提交，请在终端核对勾选状态" : "Unconfirmed. Check the selection in Terminal.";
+      }
+      pendingQuestions.delete(route);
+      if (current()) update();
+      else bindGeminiQuestions(chat);
+    };
+  }
+}
+
+
 function render(r) {
   state.read = r; renderMeta(r);
-  if (readsNativeConversation() || taskChatParams(state.cur).has("task_id")) renderDesktopComposer();
+  if (followupCli(state.cur) || readsNativeConversation() || taskChatParams(state.cur).has("task_id")) renderDesktopComposer();
   renderTerminalKeys();
   const msgs = state.msgs;
   const mode = viewedChatTranslation();
   if (mode) updateLatestReplyTranslation(mode, msgs, r.state);
   renderChatTranslationControls(mode);
-  const key = JSON.stringify([state.first, state.total, state.scrHash, r.state]);
-  if (key === state.lastKey) return;
-  state.lastKey = key;
+  const live = hasTerminal(state.cur) && state.cur.agent === "agy" && !state.cur.isolation_id && r.state === "busy";
+  const key = JSON.stringify([state.first, state.total, live ? "" : state.scrHash, r.state, Boolean(msgs), live, r.question && r.screen_hash]);
+  const redraw = key !== state.lastKey;
   const chat = $("#chat"), scr = $("#screen");
-  const stickC = nearBottom(chat) || !chat.innerHTML, stickS = nearBottom(scr) || !scr.textContent;
-  chat.innerHTML = msgs ? (state.hasMore ? `<div class="earlier"><button class="btn ghost xs" id="earlier">Load earlier messages</button></div>` : "")
-    + renderMessages(msgs, r.state, null, readsNativeConversation(), mode) : emptyChat(true);
-  if (msgs) bindMessageTranslations(chat, msgs, mode, state.first, refreshChatTranslationDisplay);
+  if (!redraw && !live && !r.gemini_work && scr.textContent === state.screenText) return;
+  const restore = preserveChat(chat, [[state.cur.id, {...r, messages:msgs, first:state.first}]], !!state.loadingEarlier);
+  const stickS = nearBottom(scr) || !scr.textContent;
+  if (redraw) {
+    state.lastKey = key;
+    chat.innerHTML = msgs || live ? (state.hasMore ? `<div class="earlier"><button class="btn ghost xs" id="earlier">Load earlier messages</button></div>` : "")
+      + renderMessages(msgs || [], r.state, null, readsNativeConversation(), mode, state.first, live, () => chatFileDir(r.session || state.cur, sessionTask(), state.cur?.node)) : emptyChat(true);
+    bindGeminiQuestions(chat);
+    if (msgs) bindMessageTranslations(chat, msgs, mode, state.first, refreshChatTranslationDisplay);
+  }
+  const hasWork = state.cur.agent === "agy" && !state.cur.isolation_id && updateGeminiWork(chat, r.gemini_work, null, live);
+  if (live) updateLiveTurn($(".live-turn", chat), r, msgs?.at(-1), hasWork);
   if (scr.textContent !== state.screenText) scr.textContent = state.screenText;
-  if (stickC) chat.scrollTop = chat.scrollHeight;
+  restore();
   if (stickS) scr.scrollTop = scr.scrollHeight;
 }
 function renderTaskTimeline(timeline, snapshot) {
@@ -3764,60 +5195,79 @@ function renderTaskTimeline(timeline, snapshot) {
   if (mode) updateTaskReplyTranslation(mode, snapshot);
   renderChatTranslationControls(mode);
   const renderKey = JSON.stringify([snapshot.revision, timeline.loadingEarlier, mode?.revision]);
-  if (timeline.renderKey === renderKey) return;
+  const refreshWork = () => {
+    for (const source of snapshot.sources) {
+      const m = source.participant;
+      if (m.agent === "agy" && !m.isolation_id)
+        updateGeminiWork($("#chat"), source.gemini_work, m, !source.error && source.state === "busy");
+    }
+  };
+  const chat = $("#chat");
+  const restore = preserveChat(chat, snapshot.sources.map(s => [s.participant.id, s]), timeline.loadingEarlier);
+  if (timeline.renderKey === renderKey) {
+    refreshWork();
+    restore();
+    return;
+  }
   timeline.renderKey = renderKey;
-  const chat = $("#chat"), stick = !timeline.loadingEarlier && (nearBottom(chat) || !chat.innerHTML);
-  const top = chat.getBoundingClientRect().top;
-  const anchor = !stick && $$('[data-task-message]', chat).find((element) => element.getBoundingClientRect().bottom > top);
-  const offset = anchor && anchor.getBoundingClientRect().top;
-  const previous = anchor && timeline.renderedMessages?.find((message) => message.taskKey === anchor.dataset.taskMessage);
-  timeline.renderedMessages = snapshot.messages;
   const earlier = snapshot.hasMore ? `<div class="earlier"><button class="btn ghost xs" id="earlier" ${timeline.loadingEarlier ? "disabled" : ""}>${timeline.loadingEarlier ? "Loading…" : "Load earlier messages"}</button></div>` : "";
   const unavailable = snapshot.unavailable.length ? `<p class="small muted task-timeline-status" role="status">History unavailable for ${esc(snapshot.unavailable.map((member) => member.label).join(", "))}.</p>` : "";
-  const messages = snapshot.messages.length ? renderMessages(snapshot.messages, null, null, false, mode, 0)
+  const messages = snapshot.messages.length ? renderMessages(snapshot.messages, null, null, false, mode, 0, false,
+    member => chatFileDir(snapshot.sources.find(s => s.participant.id === member.id)?.session || taskMemberSession(member), sessionTask(), member.node))
     : `<p class="small muted task-timeline-status">${snapshot.loading ? "Loading task chat…" : "No messages yet."}</p>`;
-  const working = snapshot.sources.filter((source) => !source.error && ["busy", "attention"].includes(source.state)).map(({participant, state: status}) =>
-    `<div class="typing">${taskAgentAvatar(participant)}<span>${esc(participant.label)} · ${status === "busy" ? "Working…" : "Waiting for input"}</span></div>`).join("");
+  const working = snapshot.sources.filter((source) => !source.error && ["busy", "attention"].includes(source.state)).map(source => {
+    const {participant, state: status} = source;
+    return geminiQuestion(source, participant, timeline.taskId) ||
+      `<div class="typing">${taskAgentAvatar(participant)}<span>${esc(participant.label)} · ${status === "busy" ? "Working…" : "Waiting for input"}</span></div>`;
+  }).join("");
   chat.innerHTML = earlier + unavailable + messages + working;
+  bindGeminiQuestions(chat);
+  refreshWork();
   bindMessageTranslations(chat, snapshot.messages, mode, 0, refreshChatTranslationDisplay);
-  if (stick) chat.scrollTop = chat.scrollHeight;
-  else if (anchor) {
+  restore(key => {
     // A replacement page can give the same transcript record a different index.
-    const replacement = previous?.ts != null && snapshot.messages.find((message) =>
+    const previous = timeline.renderedMessages?.find(message => message.taskKey === key);
+    return previous?.ts != null && snapshot.messages.find(message =>
       message.taskParticipant.id === previous.taskParticipant.id && message.ts === previous.ts
-        && message.role === previous.role && message.text === previous.text);
-    const next = $(`[data-task-message="${CSS.escape(replacement?.taskKey || anchor.dataset.taskMessage)}"]`, chat);
-    if (next) chat.scrollTop += next.getBoundingClientRect().top - offset;
-  }
+        && message.role === previous.role && message.text === previous.text)?.taskKey;
+  });
+  timeline.renderedMessages = snapshot.messages;
 }
 function emptyChat(noTranscript) {
   const a = agentInfo(state.cur);
   return `<div class="chat-empty"><span class="avatar" style="--c:${a.c}">${a.i ? ic(a.i) : esc(a.letter)}</span><h3>${esc(a.label)}</h3>
     <div>${noTranscript ? "This session has no structured conversation log. The Terminal tab shows it live." : "Send a message to get started."}</div></div>`;
 }
-function renderMessages(msgs, st, who, native = false, translation = null, first = state.first) {
-  if (!msgs.length && !(native && st === "busy")) return who ? `<div class="empty-w">No messages.</div>` : emptyChat(false);
+function renderMessages(msgs, st, who, native = false, translation = null, first = state.first, partial = false, directory = () => null) {
+  if (!msgs.length && !partial && !["busy", "attention", "starting"].includes(st)) return who ? `<div class="empty-w">No messages.</div>` : emptyChat(false);
   const a = agentInfo(who || state.cur), av = `<span class="avatar sm" style="--c:${a.c}">${a.i ? ic(a.i) : esc(a.letter)}</span>`;
   const out = [];
-  // Name the agent only in a chat with several agents, and only where the speaker changes.
+  // Give each group of replies a speaker. A tool call is not a change of speaker.
   const several = new Set(msgs.map((x) => x.taskParticipant?.id).filter(Boolean)).size > 1;
   let lastSpeaker = null;
   for (let i = 0; i < msgs.length; i++) {
     const m = msgs[i], member = m.taskParticipant;
-    const attrs = member ? ` data-participant="${esc(member.id)}" data-task-message="${esc(m.taskKey)}"` : "";
-    const showName = several && member && member.id !== lastSpeaker;
-    if (member) lastSpeaker = member.id;
-    const name = showName ? `<div class="msg-agent-name" title="${esc(member.node)}">${esc(member.label)}</div>` : "";
+    const attrs = member ? ` data-participant="${esc(member.id)}" data-task-message="${esc(m.taskKey)}"` : ` data-chat-index="${first + i}"`;
+    const showName = member && (several || member.role) && member.id !== lastSpeaker;
+    const name = showName ? `<div class="msg-agent-name" title="${esc(member.node)}">${esc(member.label)}${member.role ? ` <small class="muted">${esc(member.role)}</small>` : ""}</div>` : "";
     const prefix = several && member ? `<span>${esc(member.label)} ·</span>` : "";
     const sameSource = (other) => other?.taskParticipant?.id === member?.id;
-    if ((native || member?.kind === "gui") && m.role === "assistant" && m.phase === "commentary") {
+    if (member && m.role === "user" && m.relayLabel) {
+      // A reply also appears in the answering agent's transcript. Keep its forwarded copy compact.
+      lastSpeaker = null;
+      const k = "relay:" + m.taskKey;
+      const preview = m.text.split("\n", 1)[0].replace(/^#{1,6}\s+|\*\*|`/g, "");
+      out.push(`<details class="tp-exchange"${attrs} data-k="${esc(k)}" ${state.openTools.has(k) ? "open" : ""}>
+        <summary>${ic("handoff")}<b>${esc(m.relayLabel)}</b><span>${esc(preview)}</span>${ic("chev")}</summary>
+        <div class="md">${md(m.text, directory(member))}</div></details>`);
+    } else if ((native || member?.kind === "gui") && m.role === "assistant" && m.phase === "commentary") {
       const progress = [m];
       while (msgs[i + 1]?.role === "assistant" && msgs[i + 1].phase === "commentary" && sameSource(msgs[i + 1])) progress.push(msgs[++i]);
       const k = "progress:" + (m.taskKey || (m.ts || "") + m.text.slice(0, 40));
       out.push(`<details class="tools chat-progress"${attrs} data-k="${esc(k)}" ${state.openTools.has(k) ? "open" : ""}><summary>${ic("chev", "chev")}
         ${prefix}
         <span>Progress</span><span class="last">${esc(progress.at(-1).text.split("\n")[0])}</span></summary>
-        <div class="progress-notes">${progress.map((note) => `<div class="md">${md(note.text)}</div>`).join("")}</div></details>`);
+        <div class="progress-notes">${progress.map((note) => `<div class="md">${md(note.text, directory(member))}</div>`).join("")}</div></details>`);
     } else if (m.role === "tool") {
       const grp = [m]; while (msgs[i + 1]?.role === "tool" && sameSource(msgs[i + 1])) grp.push(msgs[++i]);
       const k = m.taskKey || (m.ts || "") + m.text.slice(0, 40);
@@ -3832,16 +5282,29 @@ function renderMessages(msgs, st, who, native = false, translation = null, first
       const label = entry?.pending ? "Translating…" : translated ? "Show original"
         : entry?.text ? "Show translation" : entry?.failed ? "Retry translation" : "Translate";
       const action = target ? `<button type="button" class="btn ghost xs message-translation" data-message-translation="${i}"${entry?.pending ? " disabled" : ""}>${label}</button>` : "";
-      const content = md(translated ? entry.text : m.text);
+      const original = m.role === "user" ? m.text.replace(/\n*\[AIHub memory\][^\n]*/g, "") : m.text;
+      const content = md(translated ? entry.text : original, directory(member));
       const body = `<div class="md">${content}</div>${action}`;
       if (m.role === "user") out.push(`<div class="turn user"${attrs}><div class="bubble">
-        ${showName ? `<div class="msg-recipient">To ${esc(member.label)}</div>` : ""}${body}</div></div>`);
+        ${several && showName ? `<div class="msg-recipient">To ${esc(member.label)}</div>` : ""}${body}</div></div>`);
       else if (member) out.push(`<div class="turn assistant"${attrs}>${taskAgentAvatar(member)}<div class="body">${name}${body}</div></div>`);
-      else out.push(`<div class="turn assistant">${av}<div class="body md">${content}${action}</div></div>`);
+      else out.push(`<div class="turn assistant"${attrs}>${av}<div class="body md">${content}${action}</div></div>`);
+      lastSpeaker = m.role === "user" ? null : member?.id;
+    }
+    const source = member || who || state.cur;
+    if (m.role === "user" && (source?.agent || source) === "agy" && !source.isolation_id) {
+      const index = m.taskIndex ?? first + i;
+      out.push(`<div data-work-at="${esc(index)}" data-work-owner="${esc(member?.id)}"></div>`);
     }
   }
-  if (st === "busy" && (native || msgs.at(-1)?.role !== "assistant")) out.push(`<div class="typing">${av}<span class="dots"><span></span><span></span><span></span></span>Working…</div>`);
-  if (st === "attention") out.push(`<div class="typing">${av}<span>The agent is asking something. Check the Terminal tab or use the keys below.</span></div>`);
+  if (partial) out.push(liveTurn(av));
+  else if (st === "busy" && (native || msgs.at(-1)?.role !== "assistant")) out.push(`<div class="typing">${av}<span class="dots"><span></span><span></span><span></span></span>Working…</div>`);
+  if (!who && state.cur?.agent === "agy" && ["starting", "attention"].includes(st)) {
+    const card = st === "attention" && geminiQuestion(state.read);
+    if (card) return out.join("") + card;
+    const hint = st === "starting" ? "Starting Gemini…" : "Gemini needs your input.";
+    out.push(`<div class="typing">${av}<span>${hint}</span><button class="btn soft sm" type="button" data-review-terminal>${ic("terminal")}View terminal</button></div>`);
+  } else if (st === "attention") out.push(`<div class="typing">${av}<span>The agent is asking something. Check the Terminal tab or use the keys below.</span></div>`);
   return out.join("");
 }
 async function loadEarlier() {
@@ -3868,16 +5331,19 @@ async function loadEarlier() {
     if (state.loadingEarlier !== load || location.hash !== load.hash || !sameS(s, state.cur)
         || state.sessionReadView !== load.view || (load.view === "conversation") !== readsNativeConversation()
         || taskChatChanged() || taskChatParams(s).toString() !== scope || task?.assignee_conversation !== namedTaskChat()?.assignee_conversation
-        || state.first !== load.before || !r.messages) return;
+        || state.first !== load.before || !r.messages || geminiLogChanged(s, r)) return;
     if (load.view && (state.nativeChatInvalid || r.session?.conversation_id !== binding)) { invalidateNativeChat(); return; }
-    const chat = $("#chat"), h0 = chat.scrollHeight, t0 = chat.scrollTop;
+    if (s.agent === "agy" && !s.isolation_id)
+      state.read.gemini_work = mergeGeminiWork(state.read.gemini_work, r, r.first);
     state.msgs = [...r.messages, ...state.msgs]; state.first = r.first; state.hasMore = r.has_more; state.lastKey = "";
     render(state.read);
-    chat.scrollTop = chat.scrollHeight - h0 + t0;  // keep the reader's place
   } catch (e) { if (state.loadingEarlier === load && location.hash === load.hash) toast(e.message, true); }
   finally { if (state.loadingEarlier === load) state.loadingEarlier = null; }
 }
-$("#chat").addEventListener("click", (e) => { if (e.target.id === "earlier") loadEarlier(); });
+$("#chat").addEventListener("click", (e) => {
+  if (e.target.id === "earlier") loadEarlier();
+  if (e.target.closest("[data-review-terminal]")) setTab("screen");
+});
 $("#chat").addEventListener("scroll", () => { if ($("#chat").scrollTop < 60) loadEarlier(); });
 $("#chat").addEventListener("toggle", (e) => { const d = e.target; if (!d.matches?.("details.tools")) return; d.open ? state.openTools.add(d.dataset.k) : state.openTools.delete(d.dataset.k); }, true);
 document.addEventListener("click", async (e) => {  // code-block Copy buttons in any chat (session and task pages)
@@ -3890,6 +5356,8 @@ function setTab(t, remember = false, retryOpenConflict = false) {
     try { sessionStorage.setItem(sessionTabKey(state.cur), t); } catch {}
   }
   const was = state.tab; state.tab = t;
+  if (was === "screen" && t !== "screen") terminalInput.reset();
+  if (was !== t) resetChatReader($("#chat"));
   if (was !== t) ++translationTabRevision;
   if (was !== t && desktopTuiView) cancelDesktopSubmission(desktopTuiView);
   if (was && was !== t && (state.taskTimeline || t === "screen" || readsNativeConversation(state.cur, was) !== readsNativeConversation(state.cur, t)))
@@ -3913,7 +5381,11 @@ function setTab(t, remember = false, retryOpenConflict = false) {
   }
   if (was !== t && mappedDesktopView()) queueDesktopDraft(desktopTuiView);
   if (t === "tui" || t === "chatgpt") return;
-  const el = t === "chat" ? $("#chat") : $("#screen"); el.scrollTop = el.scrollHeight;
+  if (was !== t) {
+    const el = t === "chat" ? $("#chat") : $("#screen");
+    el.scrollTop = el.scrollHeight;
+  }
+  if (t === "screen" && matchMedia("(pointer:fine)").matches) terminalInput.focus();
 }
 $$("#tabs button").forEach((b) => (b.onclick = () => {
   setTab(b.dataset.tab, true);
@@ -3929,9 +5401,26 @@ $("#btn-keys").onclick = () => {
   state.keysOn = !state.keysOn;
   renderTerminalKeys();
 };
+$("#codex-permissions").onclick = async (e) => {
+  const button = e.currentTarget;
+  if (button.disabled || !state.cur || taskChatChanged()) return;
+  button.dataset.opening = "1";
+  button.disabled = true;
+  try {
+    await post(taskChatUrl(state.cur, "/keys"), {codex_permissions: true});
+  } catch (error) { toast(error.message, true); }
+  finally {
+    delete button.dataset.opening;
+    setTimeout(poll, 300);
+  }
+};
 $("#keys").onclick = async (e) => {
   const key = e.target.closest("[data-k]")?.dataset.k;
   if (!key || !state.cur || taskChatChanged()) return;
+  if (state.tab === "screen") {
+    terminalInput.focus();
+    return terminalInput.key(key);
+  }
   try { await post(taskChatUrl(state.cur, "/keys"), { keys: [key] }); setTimeout(poll, 300); }
   catch (error) { toast(error.message, true); }
 };
@@ -3964,6 +5453,13 @@ $("#dlg-handoff").onclose = async () => {
 
 /* composer */
 const input = $("#input");
+input.insertAdjacentHTML("afterend", followupRow("s-followup"));
+const sessionFollowup = $("#s-followup");
+sessionFollowup.onchange = renderDesktopComposer;
+const sessionImageNotice = document.createElement("div");
+sessionImageNotice.className = "small muted hidden";
+sessionImageNotice.textContent = isolatedImageNotice;
+$("#chips").after(sessionImageNotice);
 const taskChatSendNotice = document.createElement("div");
 taskChatSendNotice.id = "task-chat-send-notice";
 taskChatSendNotice.className = "small task-group-error hidden";
@@ -4079,16 +5575,27 @@ function renderDesktopComposer() {
   const nativeBlocked = native && (!state.nativeChatReady || nativeChatWaiting() || nativeHeld || reopening);
   const scope = desktop ? null : sessionTaskDraft(), delivery = scope?.member.delivery?.state;
   const unconfirmed = scope && !composerSending && (scope.draft.held || delivery === "unknown");
+  const cli = followupCli(state.cur);
+  const followupSource = state.sessionTaskId ? scope?.member : state.read?.followup_chat ? state.read : null;
+  const issue = followupIssue(input.value, scope?.draft.refs.length, state.cur, state.files, sessionIsolation());
+  const mode = renderFollowup(sessionFollowup, cli && state.read?.state === "busy" ? followupSource : null,
+    cli && JSON.stringify([key, scope?.member.id, state.cur.node, state.cur.id]),
+    Boolean(composerSending || composerTranslating || delivery || unconfirmed), issue, Boolean(input.value || state.files.length),
+    state.read?.state === "idle" && (!scope || scope.member.state === "idle"));
+  const cliBlocked = cli && (sessionFollowup.hasAttribute("data-held") || !state.read || ["starting", "attention"].includes(state.read.state)
+    || (state.read.state === "busy" && !mode) || (scope?.member.state === "busy" && !mode));
   const sendNotice = scope?.draft.error && !unconfirmed && !composerSending && !composerTranslating
     ? scope.draft.notice : "";
   if (taskChatSendNotice.textContent !== sendNotice) taskChatSendNotice.textContent = sendNotice;
   taskChatSendNotice.classList.toggle("hidden", !sendNotice);
   const groupHint = scope && (scope.group.error || (unconfirmed ? "Delivery unconfirmed. Check the original agent chat."
     : delivery === "pending" || composerSending ? "Sending…"
-      : ["offline", "unavailable", "changed", "reserved"].includes(scope.member.state) ? TASK_GROUP_STATE[scope.member.state]
+      : ["offline", "unavailable", "changed", "reserved", "starting", "attention"].includes(scope.member.state) ? TASK_GROUP_STATE[scope.member.state]
         : !state.taskChatReady ? "Checking the task chat…"
-        : ["busy", "attention"].includes(state.read?.state) ? STATE_LABEL[state.read.state] : ""));
-  const attachmentsBlocked = state.files.length && (!canAttachFiles()
+        : !mode && ["busy", "attention"].includes(state.read?.state) ? STATE_LABEL[state.read.state] : ""));
+  const original = originalSession(state.cur, sessionIsolation()), picking = selectingOriginals(input);
+  const wrongRecipient = originalMismatch(state.files, original);
+  const attachmentsBlocked = state.files.length && (wrongRecipient || !canAttachFiles()
     || (canAttachDesktopImages() && state.files.some((file) => !isDesktopImage(file))));
   const uploadsPending = state.files.some((file) => !attachmentReady(file));
   const taskBlocked = taskChatChanged() || state.taskChatError || groupHint || attachmentsBlocked;
@@ -4102,20 +5609,26 @@ function renderDesktopComposer() {
   reopenDesktopInput.classList.toggle("hidden", !(recovery && state.cur.desktop_reopen));
   reopenDesktopInput.disabled = Boolean(reopening || composerSending || composerTranslating || nativeChatWaiting());
   reopenDesktopInput.textContent = reopening ? "Reopening…" : "Reopen on Windows";
-  sendButton.title = scope ? `Send to ${scope.member.label}` : desktop ? "Send to the desktop chat" : nativeBlocked ? "The agent cannot receive a new message yet" : "Send";
+  sendButton.title = mode === "queue" ? "Queue for the next turn" : mode === "steer" ? "Steer the current turn"
+    : scope ? `Send to ${scope.member.label}` : desktop ? "Send to the desktop chat" : nativeBlocked ? "The agent cannot receive a new message yet" : "Send";
+  sendButton.setAttribute("aria-label", sendButton.title);
   const writingDraft = view && desktopTuiOperation?.kind === "draft"
     && sameS(desktopTuiOperation.session, view.session);
   const waitingForSend = view?.canEdit && !view.edit && !view.review && Boolean(editorText(view).trim());
-  sendButton.disabled = Boolean(composerSending || composerTranslating || nativeBlocked || taskBlocked || uploadsPending || (desktopTuiOperation && !writingDraft) || (desktop &&
+  sendButton.disabled = Boolean(composerSending || composerTranslating || nativeBlocked || cliBlocked || (mode && (issue || (!input.value.trim() && !state.files.length)))
+    || taskBlocked || picking || uploadsPending || (desktopTuiOperation && !writingDraft) || (desktop &&
     (!view?.available || !view.canEdit || !view.viewId || !input.value.trim() || view.sending || hasDraftConflict(view)
       || waitingForSend || desktopTuiTerminal?.terminal?.inputPending)));
   const attach = $("#composer-attach");
   attach.classList.toggle("hidden", !canAttachFiles());
-  attach.title = canAttachDesktopImages() ? "Attach images" : "Attach files or images";
+  attach.disabled = picking;
+  attach.title = original ? originalPickerHint : sessionImagesOnly() ? "Attach images" : "Attach files or images";
   attach.setAttribute("aria-label", attach.title);
+  sessionImageNotice.classList.toggle("hidden", !(mode && sessionIsolation() && sessionImagesOnly()));
   $("#chips").classList.toggle("hidden", !canAttachFiles() && !attachmentsBlocked);
-  $("#session").classList.toggle("native-chat-waiting", nativeBlocked || Boolean(taskBlocked));
-  let nativeHint = sendHint;
+  $("#session").classList.toggle("native-chat-waiting", nativeBlocked || Boolean(taskBlocked || cliBlocked));
+  let nativeHint = !cliBlocked ? sendHint : state.read?.state === "attention" ? "Review the prompt in Terminal."
+    : state.read?.state === "busy" || scope?.member.state === "busy" ? "Wait for the current turn to finish." : "Checking the terminal…";
   if (native) {
     if (state.nativeChatError) nativeHint = state.nativeChatError;
     else if (nativeHeld && !composerSending) nativeHint = reviewed ? "Review the messages above, then unlock Send." : "Previous send unconfirmed. Check the original chat before sending again.";
@@ -4124,11 +5637,11 @@ function renderDesktopComposer() {
     else if (recovery) nativeHint = recovery === "image" && state.files.length
       ? "Image not sent. Remove it to send text only, or reopen the desktop chat." : "The desktop input needs attention.";
   }
-  const attachmentHint = canAttachDesktopImages() ? "Remove files other than local PNG, JPEG, WebP, or GIF images."
+  const attachmentHint = wrongRecipient ? originalRecipientHint : canAttachDesktopImages() ? "Remove files other than local PNG, JPEG, WebP, or GIF images."
     : "This recipient accepts text only. Remove attachments to send.";
   const uploadHint = state.files.some((file) => composerUploads.get(file)?.error)
     ? "Resume or remove interrupted uploads." : "Waiting for attachments to upload…";
-  const hint = !desktop ? state.taskChatError || groupHint || (attachmentsBlocked ? attachmentHint : uploadsPending ? uploadHint : nativeHint) : !view?.available ? "Waiting for the desktop draft connection…"
+  const hint = !desktop ? state.taskChatError || groupHint || (attachmentsBlocked ? attachmentHint : picking ? "Checking local files…" : uploadsPending ? uploadHint : nativeHint) : !view?.available ? "Waiting for the desktop draft connection…"
     : view.sending ? "Sending to the desktop…"
     : hasDraftConflict(view) ? "Compare with the desktop draft above"
     : desktopTuiOperation?.kind === "draft" ? "Syncing draft to the desktop…"
@@ -4203,7 +5716,7 @@ input.oninput = (event) => {
   if (scope?.draft.error && !scope.draft.held) {
     Object.assign(scope.draft, {notice: "", error: false});
     renderDesktopComposer();
-  }
+  } else if (chosenFollowup(sessionFollowup)) renderDesktopComposer();
   if (!event.isComposing && !desktopComposition) editMappedDesktopDraft(mappedDesktopView());
 };
 input.addEventListener("compositionstart", () => {
@@ -4226,7 +5739,7 @@ input.onkeydown = (e) => {
 };
 const composerUploads = new WeakMap();
 const uploadChunkSize = 1024 * 1024;
-const attachmentReady = (file) => Boolean(file.workspacePath || composerUploads.get(file)?.complete);
+const attachmentReady = (file) => Boolean(file instanceof LocalOriginal || file.workspacePath || composerUploads.get(file)?.complete);
 function uploadChipStatus(upload) {
   if (upload.complete) return "Ready";
   const percent = Math.min(99, Math.floor(100 * upload.offset / Math.max(1, upload.size)));
@@ -4287,15 +5800,17 @@ async function uploadComposerFile(file) {
   }
 }
 function addFiles(list) {
+  const issue = chosenFollowup(sessionFollowup) && followupIssue("", false, state.cur, [...list], sessionIsolation());
+  if (issue) return toast(issue, true);
   if (!canAttachFiles()) {
-    if (list.length) toast("The desktop chat accepts text only.", true);
+    if (list.length) toast(sessionIsolation() ? isolatedFileHint : "The desktop chat accepts text only.", true);
     return;
   }
   const files = [...list], allowed = canAttachDesktopImages() ? files.filter(isDesktopImage) : files;
   if (allowed.length < files.length) toast("Choose a local PNG, JPEG, WebP, or GIF image.", true);
   const added = [...new Set(allowed)].filter((file) => !state.files.includes(file));
   for (const file of added) {
-    if (!file.workspacePath)
+    if (!file.workspacePath && !(file instanceof LocalOriginal))
       composerUploads.set(file, {id: chatRequestId(), size: file.size, offset: 0, complete: false, error: "", request: null});
   }
   state.files.push(...added);
@@ -4303,13 +5818,26 @@ function addFiles(list) {
   renderDesktopComposer();
   for (const file of added) uploadComposerFile(file);
 }
+function attachmentThumb(file) {
+  const source = file instanceof LocalOriginal ? file.source : file;
+  return source?.type?.startsWith("image/") ? URL.createObjectURL(source) : "";
+}
+function originalChip(file, thumb, i, task = false) {
+  const icon = thumb ? `<img class="th" src="${thumb}" alt="">` : `<span class="th">${ic(isDesktopImage(file) ? "image" : "link")}</span>`;
+  return `<span class="chip local-original${task ? " tp-file" : ""}" title="${esc(file.path)}">
+    ${icon}<span class="chip-copy"><span class="nm">${esc(file.name)}</span>
+      <small class="chip-source">Original · ${fmtSize(file.size)}</small></span>
+    <button type="button" ${task ? "data-tp-remove" : "data-i"}="${i}" aria-label="Remove ${esc(file.name)}">${svg("x")}</button></span>`;
+}
 function renderChips() {
   for (const u of state.chipUrls || []) URL.revokeObjectURL(u);
   state.chipUrls = [];
   $("#chips").innerHTML = state.files.map((f, i) => {
+    const thumb = attachmentThumb(f);
+    if (thumb) state.chipUrls.push(thumb);
+    if (f instanceof LocalOriginal) return originalChip(f, thumb, i);
     const upload = composerUploads.get(f);
-    let th = `<span class="th">${ic("file")}</span>`;
-    if (f.type?.startsWith("image/")) { const u = URL.createObjectURL(f); state.chipUrls.push(u); th = `<img class="th" src="${u}" alt="">`; }
+    const th = thumb ? `<img class="th" src="${thumb}" alt="">` : `<span class="th">${ic("file")}</span>`;
     return `<span class="chip"${upload ? ` data-chat-upload="${upload.id}"` : ""}>${th}<span class="chip-copy"><span class="nm" title="${esc(f.workspacePath || f.name)}">${esc(f.name)}</span>
       <small class="chip-source">${f.workspacePath ? "Workspace" : upload ? uploadChipStatus(upload) : "This device"}</small></span>
       ${upload ? `<button type="button" class="${upload.error ? "" : "hidden"}" data-upload-resume="${i}" aria-label="Resume upload of ${esc(f.name)}">Resume</button>` : ""}
@@ -4346,30 +5874,56 @@ function chooseDeviceAttachment(scope) {
   if (!sameAttachmentScope(scope)) return;
   const previous = $("#file"), picker = previous.cloneNode();
   previous.replaceWith(picker);
-  picker.accept = canAttachDesktopImages() ? desktopImageAccept : "";
+  picker.accept = sessionImagesOnly() ? desktopImageAccept : "";
   picker.onchange = (event) => {
     if (sameAttachmentScope(scope)) addFiles(event.target.files);
     event.target.value = "";
   };
   picker.click();
 }
-$("#composer-attach").onclick = () => {
+function sessionAttachmentChoice(paste = false) {
   const scope = attachmentScope();
-  if (!scope) return;
-  if (!canChooseWorkspaceFiles()) { chooseDeviceAttachment(scope); return; }
+  if (!scope) return null;
+  const session = originalSession(state.cur, sessionIsolation());
+  return {
+    input, scope, session, render: renderDesktopComposer,
+    current: () => sameAttachmentScope(scope) && originalSession(state.cur, sessionIsolation()) === session,
+    copy: () => chooseDeviceAttachment(scope),
+    add: files => addFiles(paste ? files.map((f, i) => f instanceof File && f.name === "image.png"
+      ? new File([f], `pasted-${Date.now()}-${i}.png`, {type: f.type}) : f) : files)
+  };
+}
+$("#composer-attach").onclick = e => {
+  const choice = sessionAttachmentChoice();
+  if (!choice) return;
+  if (e.altKey) choice.copy();
+  else if (canChooseWorkspaceFiles()) showAttachmentChoices(choice);
+  else if (choice.session) selectAttachments(choice);
+  else choice.copy();
+};
+function showAttachmentChoices(choice, error = "") {
   attachmentView?.request?.abort();
-  attachmentView = {scope, path: "", items: [], request: null};
+  attachmentView = {choice, scope:choice.scope, path: "", items: [], request: null};
+  $("#attach-local .txt").textContent = choice.session ? "Use original on this Mac" : "Upload from this device";
+  $("#attach-copy").classList.toggle("hidden", !choice.session);
+  $("#attach-workspace").classList.toggle("hidden", choice.input !== input || !canChooseWorkspaceFiles());
+  $("#attach-original-error").textContent = error;
+  $("#attach-original-error").classList.toggle("hidden", !error);
   $("#attach-sources").classList.remove("hidden");
   $("#attach-workspace-browser").classList.add("hidden");
   $("#attach-list").textContent = "";
   $("#attach-status").textContent = "";
   attachmentDialog.showModal();
-};
-$("#attach-local").onclick = () => {
-  const scope = attachmentView?.scope;
+}
+function useAttachmentChoice(copy) {
+  const choice = attachmentView?.choice;
   attachmentDialog.close();
-  chooseDeviceAttachment(scope);
-};
+  if (!choice?.current()) return;
+  if (choice.session && !copy) selectAttachments(choice);
+  else choice.copy();
+}
+$("#attach-local").onclick = e => useAttachmentChoice(e.altKey);
+$("#attach-copy").onclick = () => useAttachmentChoice(true);
 $("#attach-workspace").onclick = () => {
   $("#attach-sources").classList.add("hidden");
   $("#attach-workspace-browser").classList.remove("hidden");
@@ -4416,11 +5970,20 @@ $("#attach-list").onclick = (event) => {
   if (!state.files.some((file) => file.workspacePath === workspacePath)) addFiles([{name: item.name, workspacePath}]);
   attachmentDialog.close();
 };
-input.onpaste = (e) => { const fs = [...(e.clipboardData?.files || [])]; if (fs.length) { e.preventDefault(); addFiles(fs.map((f, i) => f.name === "image.png" ? new File([f], `pasted-${Date.now()}-${i}.png`, { type: f.type }) : f)); } };
+function sessionTransfer(data, paste = false) {
+  if (!data?.files?.length) return;
+  const choice = sessionAttachmentChoice(paste);
+  if (choice?.session) selectAttachments(choice, data);
+  else if (choice) choice.add([...data.files]);
+  else if (!canAttachFiles()) addFiles(data.files);
+}
+input.onpaste = e => {
+  if (e.clipboardData?.files?.length) { e.preventDefault(); sessionTransfer(e.clipboardData, true); }
+};
 const comp = $("#composer");
 $("#session").ondragover = (e) => { e.preventDefault(); if (canAttachFiles()) comp.classList.add("drop"); };
 $("#session").ondragleave = (e) => { if (!e.relatedTarget || !$("#session").contains(e.relatedTarget)) comp.classList.remove("drop"); };
-$("#session").ondrop = (e) => { e.preventDefault(); comp.classList.remove("drop"); addFiles(e.dataTransfer.files); };
+$("#session").ondrop = (e) => { e.preventDefault(); comp.classList.remove("drop"); sessionTransfer(e.dataTransfer); };
 comp.onsubmit = async (e) => {
   e.preventDefault();
   const view = mappedDesktopView();
@@ -4437,6 +6000,8 @@ comp.onsubmit = async (e) => {
   if (files.some((file) => !attachmentReady(file))) return;
   const scope = sessionTaskDraft(), references = scope?.draft.refs.map((item) => item.ref) || [];
   const includeContext = scope?.draft.composerContext === true;
+  const mode = chosenFollowup(sessionFollowup);
+  const expectedChat = mode && !scope ? state.read?.followup_chat : "";
   if (!text.trim() && !files.length) return;
   const path = taskChatUrl(session, "/send");
   let outgoing = text, retryKey = null;
@@ -4466,16 +6031,25 @@ comp.onsubmit = async (e) => {
         || (scope && (includeContext !== scope.draft.composerContext
           || JSON.stringify(references) !== JSON.stringify(scope.draft.refs.map((item) => item.ref))))) return;
   }
+  if (mode !== chosenFollowup(sessionFollowup) || (mode && !scope && (!expectedChat || expectedChat !== state.read?.followup_chat))) return;
+  const issue = mode && followupIssue(outgoing, references.length, state.cur, files, sessionIsolation());
+  if (issue) return toast(issue, true);
+  if (sessionIsolation() && ((!mode && files.length) || references.length || includeContext))
+    return toast("Remove attachments and references before sending to an isolated agent.", true);
   const requestId = scope ? chatRequestId() : "";
   const payload = {text: outgoing};
-  const uploadIds = files.filter((file) => !file.workspacePath).map((file) => composerUploads.get(file).id);
+  if (mode) payload.followup = mode;
+  if (expectedChat) payload.expected_chat = expectedChat;
+  if (originalMismatch(files, originalSession(state.cur, sessionIsolation()))) return toast(originalRecipientHint, true);
+  const uploadIds = files.filter(file => !file.workspacePath).map(file =>
+    file instanceof LocalOriginal ? file.id : composerUploads.get(file).id);
   const workspaceFiles = files.filter((file) => file.workspacePath).map((file) => file.workspacePath);
   if (uploadIds.length) payload.upload_ids = uploadIds;
   if (workspaceFiles.length) payload.workspace_files = workspaceFiles;
   if (native) payload.conversation_id = binding;
   if (scope) {
     payload.request_id = requestId;
-    payload.include_task_context = includeContext;
+    if (!mode) payload.include_task_context = includeContext;
   }
   if (references.length) payload.references = references;
   composerSending = session;
@@ -4491,9 +6065,10 @@ comp.onsubmit = async (e) => {
   renderDesktopTui();
   try {
     const r = await post(path, payload);
-    if (native || scope) {
-      if (r?.ok !== true) throw new Error("Could not confirm the message was sent.");
+    if (native || scope || mode) {
+      if (r?.ok !== true || (mode && r.followup !== mode)) throw new Error("Could not confirm the message was sent.");
     }
+    if (mode) toast(followupReceipt(mode, r, session.agent));
     if (native) desktopSendRecovery.delete(holdKey);
     if (scope) {
       const used = new Set(references.map(taskGroupRefKey));
@@ -4545,6 +6120,10 @@ async function start() {
   watchChanges();
   setInterval(() => refresh().catch(() => {}), 30000);  // fallback; changes normally arrive through watchChanges
   setInterval(() => {
+    if (!document.hidden) {
+      if (taskGroupCurrent(state.taskId) && followupCli(taskGroupParticipant(taskGroupRecord(state.taskId)))) loadTaskGroup(state.taskId);
+      if (state.sessionTaskId && followupCli(state.cur)) loadTaskGroup(state.sessionTaskId);
+    }
     const view = mappedDesktopView();
     if (view && !document.hidden && !view.sending && !view.draftTimer && desktopComposition?.view !== view) {
       reviewDesktopDraft();
@@ -4572,4 +6151,19 @@ window.addEventListener("pageshow", (event) => {
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$$("dialog[open]").length && !/INPUT|TEXTAREA/.test(document.activeElement?.tagName) && !$("#panel").classList.contains("hidden")) closePanel(); });
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
 hydrateIcons();
-api("/api/nodes").then(start).catch(() => showLogin());
+async function boot() {
+  const ticket = /^#local-login=([a-f0-9]{64})$/.exec(location.hash);
+  if (ticket) {
+    history.replaceState(null, "", "#agents");
+    try {
+      await post("/api/login", {ticket: ticket[1]});
+      $("#login").classList.add("hidden");
+      return start();
+    } catch {
+      // An expired one-time ticket can still have a valid cookie.
+      $("#login").classList.add("hidden");
+    }
+  }
+  return api("/api/nodes").then(start).catch(() => showLogin());
+}
+boot();

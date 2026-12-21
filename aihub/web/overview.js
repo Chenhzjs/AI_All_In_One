@@ -40,7 +40,7 @@ function ovStatus(t) {
       ? "Add an agent on the task page; it writes the status as it works." : "The task's agents write it after their next turn."}</p>
       ${t.status !== "done" ? ask : ""}</div>`;
   }
-  return `<div class="ov-status${stale ? " stale" : ""}"><div class="md">${md(t.summary)}</div>
+  return `<div class="ov-status${stale ? " stale" : ""}"><div class="md">${md(t.summary, taskFileDir(t))}</div>
     <div class="ov-meta small muted">${esc(who)}${stale ? ` · <span class="warn-t">older than the latest activity</span>` : ""}
       ${t.status !== "done" ? `<span class="grow"></span>${ask}` : ""}</div></div>`;
 }
@@ -49,7 +49,7 @@ function ovGoal(t) {
   const text = (t.description || "").trim();
   if (!text) return `<p class="muted small">No description.</p>`;
   const long = text.length > 600 && !OV.more;
-  return `<div class="md ov-goal${long ? " clipped" : ""}">${md(long ? text.slice(0, 600) + "…" : text)}</div>
+  return `<div class="md ov-goal${long ? " clipped" : ""}">${md(long ? text.slice(0, 600) + "…" : text, taskFileDir(t))}</div>
     ${text.length > 600 ? `<button type="button" class="btn ghost xs" data-ov-more>${OV.more ? "Less" : "More"}</button>` : ""}`;
 }
 

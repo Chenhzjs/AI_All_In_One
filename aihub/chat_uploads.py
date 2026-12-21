@@ -20,6 +20,11 @@ _ID = re.compile(r"[0-9a-f]{32}")
 _UNSAFE_NAME = re.compile(r"[/\\\x00-\x1f\x7f]")
 
 
+def upload_name(name: str) -> str:
+    """The filename component used in the shared inbox and in CLI attachment references."""
+    return re.sub(r"[^A-Za-z0-9._-]", "_", name)[-120:] or "file"
+
+
 class UploadConflict(ValueError):
     """The upload exists with different metadata, or the client's offset is stale."""
 
@@ -36,8 +41,7 @@ class ChatUploads:
         return self.directory / f"{id}.json", self.directory / f"{id}.part"
 
     def _final(self, id: str, data: dict) -> Path:
-        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", data["name"])[-120:] or "file"
-        return self.root / "inbox" / data["day"] / f"{id}-{safe_name}"
+        return self.root / "inbox" / data["day"] / f"{id}-{upload_name(data['name'])}"
 
     def _manifest(self, id: str) -> dict:
         manifest, _ = self._paths(id)

@@ -37,20 +37,62 @@ from dataclasses import dataclass, field
 
 from aiohttp.web import HTTPBadGateway, HTTPConflict
 
+from . import task_rules
+
 PERMS = {"read", "send", "start", "tasks", "handoff"}
 TOOL_PERMS = {
+    "start_discussion": {"read", "tasks", "send"},
+    "search_memory": {"read", "tasks"}, "get_memory": {"read", "tasks"}, "propose_memory": {"read", "tasks"},
+    "write_memory": {"read", "tasks"},
     "list_nodes": {"read"}, "list_sessions": {"read"}, "read_session": {"read"},
     "search_task_replies": {"read"}, "task_brief": {"read"}, "read_member": {"read"},
+    "list_linked_chats": {"read"}, "read_linked_chat": {"read"}, "search_codex_history": {"read"},
     "list_projects": {"read"}, "list_tasks": {"read"}, "get_task": {"read"},
-    "send_to_session": {"send"}, "start_agent": {"start"},
+    "send_to_session": {"send"}, "start_agent": {"start"}, "check_delivery": {"read", "send"},
     "create_task": {"tasks"}, "update_task": {"tasks"}, "assign_task": {"tasks", "send"},
     "verify_task": {"tasks", "start"},
-    "handoff": {"handoff"}, "ask_agent": {"send"},
+    "handoff": {"handoff"}, "ask_agent": {"send"}, "task_files": {"read", "tasks", "send"},
 }
 
 
 class Refused(Exception):
     pass
+
+
+def check_isolated_text(text, args=None):
+    """Agent relays may carry a short question or summary, never an attachment or task prompt."""
+    from .isolation import check_message
+
+    if (not isinstance(text, str) or not text.strip() or len(text) > 2000
+            or any((args or {}).get(k) for k in ("files", "attachments", "images", "context", "cwd", "handoff"))
+            or re.search(r"(?im)\[AIHub\b|Return address task:|file://|https?://|/(?:Users|private|Volumes|home)/"
+                         r"|(?:^|[\s('\"=:：])(?:/|~/|\.\./|[a-z]:\\)\S", text)):
+        raise Refused("Send only a short plain-text question or summary. Use file review for code and files.")
+    try:
+        check_message(text)
+    except ValueError as exc:
+        raise Refused(str(exc)) from exc
+
+
+def _isolated_reply(snapshot, marker):
+    """Never substitute a screen, an intermediate response, or a newer user's turn."""
+    blank = {"status": "pending", "reply": ""}
+    if snapshot.get("state") == "attention":
+        return {**blank, "status": "needs_input", "waiting_on_prompt": True}
+    messages = snapshot.get("messages") or []
+    if snapshot.get("state") != "idle" or not messages:
+        return blank
+    prompt = next((m for m in reversed(messages) if m.get("role") == "user"), {})
+    if not _unescape(prompt.get("text") or "").strip().startswith(marker):
+        return blank
+    last = messages[-1]
+    if last.get("role") != "assistant" or last.get("phase") == "commentary":
+        return blank
+    try:
+        check_isolated_text(last.get("text"), last)
+    except Refused:
+        return {**blank, "status": "unconfirmed", "note": "Reply withheld. Review the isolated files in AIHub."}
+    return {"status": "done", "reply": last["text"]}
 
 
 def _submit_not_attempted(error: Exception) -> bool:
@@ -89,6 +131,9 @@ class Policy:
                 return bool(self.allow & {"send", "start"})
             if not args.get("session"):
                 need = {"start"}
+        if tool in ("ask_agent", "start_agent") and args and (
+                "source" in args or (args.get("preset") and str(args.get("session", "")).startswith("task:"))):
+            need = {"read", "tasks", "send", "start"}
         if tool == "assign_task" and args and not args.get("session"):
             need = {"tasks", "start"}
         return need <= self.allow
@@ -115,6 +160,9 @@ class Call:
     ended: float = 0
     reply: str = ""
     resume_id: str | None = None
+    task_id: str = ""  # assigned only after the initial Run message has been sent
+    guidance: str = ""  # latest marker expected in this execution's native transcript
+    guiding: bool = False
 
     def view(self) -> dict:
         return {"id": self.id, "depth": self.depth, "caller": "/".join(self.caller) if self.caller else None,
@@ -139,6 +187,9 @@ class Calls:
         self.ids = itertools.count(1)
 
     def call_header(self, cid: str, who: str = "an agent", depth: int = 1) -> str:
+        if getattr(self.hub, "compact_task_notes", False) is True:
+            return (f"[AIHub call {cid} from {who}, depth {depth}/{self.max_depth}] "
+                    f'{task_rules.CALL_NOTE}再调 ask_agent 传 call_id="{cid}"。\n\n')
         return (f"[AIHub call {cid} from {who}, depth {depth}/{self.max_depth}] Another agent is asking you the "
                 f"following. Answer in your final message; it is returned to the caller. If you use ask_agent "
                 f"yourself, pass call_id=\"{cid}\".\n\n")
@@ -150,7 +201,13 @@ class Calls:
         if paused_target and paused_target(node, session):
             raise Refused("that session is reserved for a paused task. Continue that task from its card")
 
+    def _isolated(self, node, session):
+        isolation = getattr(self.hub, "isolation", None)
+        return isolation is not None and isolation.identify(node, session) is not None
+
     def _check_saved_target(self, cid: str, target: tuple[str, str]) -> Call | None:
+        if self._isolated(*target):
+            raise Refused("Task runs cannot use an isolated session.")
         if cid in self.active or any(c.target == target for c in self.active.values()):
             raise Refused("that agent is already handling another call")
         previous = next((c for c in self.recent if c.id == cid), None)
@@ -170,8 +227,42 @@ class Calls:
         return None
 
     # ---- ask_agent ------------------------------------------------------------
+    @staticmethod
+    def message_text(text: str) -> str:
+        """A message must never turn into a bare Enter or contain terminal control sequences."""
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("Provide a nonempty message.")
+        text = text.replace("\r\n", "\n")
+        if re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]", text):
+            raise ValueError("Remove control characters from the message.")
+        return text
+
+    @staticmethod
+    def submission(result, *, internal=False) -> dict:
+        """Keep the receipt, never the input, files, screen or an arbitrary node error."""
+        if not isinstance(result, dict):  # Older nodes acknowledge without a receipt.
+            return {}
+        receipt = {}
+        ident = result.get("delivery_id")
+        if isinstance(ident, str) and re.fullmatch(r"[0-9a-f]{32}", ident):
+            receipt["delivery_id"] = ident
+        if result.get("ok") is not False:
+            return receipt
+        refused = result.get("delivery") == "not_attempted"
+        if refused:
+            note = "The message was not sent. Check the terminal before retrying."
+            if internal:
+                # Only a definite refusal lets a paused task return to waiting_user.
+                raise Refused(note)
+        elif receipt:
+            note = "Submission unconfirmed. Use check_delivery with this delivery_id. Do not resend the message."
+        else:
+            note = "Submission unconfirmed. Check the original terminal. Do not resend the message."
+        return {**receipt, "ok": False, "delivery": "not_attempted" if refused else "unknown",
+                "status": "not_attempted" if refused else "unconfirmed", "note": note}
+
     async def ask(self, a: dict, caller: tuple | None, max_timeout: int | None = None, on_start=None,
-                  *, on_dispatch=None, check_ready=None) -> dict:
+                  *, on_dispatch=None, check_ready=None, task_id="", launch_child=None) -> dict:
         """Send `a["text"]` to a session (or start `a["preset"]`) and wait for the reply.
 
         max_timeout set = internal call by the hub (task runs, verification): longer timeout, not counted against
@@ -181,9 +272,18 @@ class Calls:
         node, session, preset = a["node"], a.get("session", ""), a.get("preset", "")
         if not session and not preset:
             raise Refused("give either session (an existing agent) or preset (start a new one)")
+        if caller and self._isolated(*caller):
+            raise Refused("Isolated sessions cannot delegate calls.")
+        isolated = bool(session and self._isolated(node, session))
+        if isolated:
+            if max_timeout is not None or task_id or check_ready or on_dispatch:
+                raise Refused("Use a short question instead of assigning a task run to an isolated session.")
+            check_isolated_text(a["text"], a)
         cap = max_timeout or self.timeout
         timeout = min(int(a.get("timeout") or cap), cap)
         parent = self.active.get(a.get("call_id") or "")
+        if launch_child and a.get("call_id") and (not parent or parent.target != caller):
+            raise Refused("The parent call does not match this task member.")
         if parent is None and caller:
             parent = next((c for c in self.active.values() if c.target == caller), None)
         depth = parent.depth + 1 if parent else 1
@@ -213,17 +313,48 @@ class Calls:
         try:
             if on_dispatch:
                 await on_dispatch(cid)
-            text = self.call_header(cid, who, depth) + a["text"]
-            if session:
-                await self.hub.send(node, session, text)
+            if session and self._isolated(node, session) != isolated:
+                raise Refused("The target's isolation changed. Check the session before sending.")
+            header = (f"[AIHub call {cid} isolated] Answer with a brief plain-text summary. "
+                      "Submit files through review.\n\n" if isolated else self.call_header(cid, who, depth))
+            text = header + a["text"]
+            receipt = {}
+            if launch_child:
+                # Reserve the slot and check call depth before starting a task member.
+                wait = a.get("wait", True)
+                child = await launch_child(cid, header if wait else "")
+                session = child["session"]
+                call.target = call.chain[-1] = (node, session)
+                if not wait:
+                    call.status = "started"
+                    return {**child, "status": call.status}
+            elif session:
+                if isolated:
+                    # The trusted call marker is part of the delivery protocol, not the message to map.
+                    sent = await self.hub.send(node, session, a["text"], isolated_header=header)
+                else:
+                    sent = await self.hub.send(node, session, text)
+                receipt = self.submission(sent, internal=call.internal)
+                if "status" in receipt:
+                    call.status = receipt["status"]
+                    return {"call_id": cid, "node": node, "session": session, **receipt}
             else:
                 session = (await self.hub.launch(node, preset, a.get("cwd", ""), text))["id"]
                 call.target = call.chain[-1] = (node, session)
             if on_start:
                 await on_start(session)
-            res = await self.wait(node, session, self._marker(cid), timeout)
+            call.task_id = task_id
+            res = await self.wait(node, session, self._marker(cid), timeout, run=call if task_id else None,
+                                  isolated=isolated)
+            if launch_child:
+                res = {**child, **res}
+                for key in ("reply", "screen"):
+                    if res.get(key):
+                        res[key] = self.hub.collaboration.redact(res[key])
             call.status, call.reply = res["status"], res.get("reply", "")
-            return {"call_id": cid, "node": node, "session": session, **res}
+            if call.guidance:
+                res["guidance"] = call.guidance
+            return {"call_id": cid, "node": node, "session": session, **res, **receipt}
         except Exception:
             call.status = "error"
             raise
@@ -258,7 +389,7 @@ class Calls:
         """
         state = snapshot.get("state") or "idle"
         msgs = snapshot.get("messages")
-        if msgs is None:  # no structured log (yet): judge by the screen
+        if msgs is None or (not msgs and state == "attention"):  # may be waiting before the log exists
             screen = (snapshot.get("screen") or "")[-6000:]
             if state == "attention":  # e.g. Claude Code's "trust this folder?" before its log exists
                 return {"status": "needs_input", "waiting_on_prompt": True, "reply": "", "screen": screen[-2000:],
@@ -283,31 +414,53 @@ class Calls:
             return {**result, "status": "done"}
         return {**result, "status": "pending"}
 
-    async def wait(self, node: str, session: str, marker: str, timeout: int) -> dict:
+    async def wait(self, node: str, session: str, marker: str, timeout: int, *, run: Call | None = None,
+                   isolated=False) -> dict:
         """Poll until the reply after `marker` is settled (same result twice in a row), or time out."""
         deadline = time.monotonic() + timeout
         previous, seen_busy, result = None, False, {"status": "pending", "reply": ""}
         while time.monotonic() < deadline:
             await asyncio.sleep(2)
+            if run and run.guiding:
+                previous = None
+                continue
+            expected = run.guidance if run else ""
             snapshot = await self.hub.read(node, session, limit=3000)  # big enough to still contain the marker
+            if run and (run.guiding or expected != run.guidance):
+                previous = None
+                continue
             seen_busy |= snapshot.get("state") == "busy"
-            result = self._reply_after(snapshot, marker)
+            # In a guided run, neither the original response nor terminal text is an acceptance result.
+            result = _isolated_reply(snapshot, marker) if isolated else self._reply_after(snapshot, expected or marker)
+            if expected and (result["status"] == "missing" or snapshot.get("messages") is None):
+                if snapshot.get("state") == "attention":
+                    result = {"status": "needs_input", "waiting_on_prompt": True, "reply": ""}
+                elif snapshot.get("state") == "idle":
+                    result = {"status": "unconfirmed", "reply": "",
+                              "note": "Guidance was not found in the chat. Check the terminal before verifying."}
+                else:
+                    previous = None
+                    continue
             if result.pop("screenonly", False) and not seen_busy and result["status"] == "done":
                 continue  # screen-only agents: wait until they were seen working
-            if result["status"] in ("done", "needs_input") and result == previous:
+            if result["status"] in ("done", "needs_input", "unconfirmed") and result == previous:
                 return result
             previous = result
         return {**result, "status": "timeout",
                 "note": f"no final answer within {timeout}s; the agent may still be working. Use read_session later."}
 
-    async def peek(self, node: str, session: str, cid: str, resume_id: str = "") -> dict:
+    async def peek(self, node: str, session: str, cid: str, resume_id: str = "", *, guidance: str = "") -> dict:
         """One look at a task call's reply, without sending anything (the "check again" buttons)."""
         base = {"call_id": cid, "node": node, "session": session}
+        if self._isolated(node, session):
+            return {**base, "status": "unknown", "reply": "", "note": "Cannot inspect an isolated task run."}
         try:
             snapshot = await self.hub.read(node, session, limit=3000, screen=False)
         except Exception:
             return {**base, "status": "unknown", "reply": "", "note": "The saved session could not be read."}
-        result = self._reply_after(snapshot, self._marker(cid, resume_id))
+        if guidance and snapshot.get("messages") is None:
+            return {**base, "status": "unknown", "reply": "", "note": "Cannot confirm guidance from a screen."}
+        result = self._reply_after(snapshot, guidance or self._marker(cid, resume_id))
         result.pop("screenonly", None)
         if result["status"] == "missing":
             return {**base, **result, "status": "unknown", "note": "The original message is missing from the session."}
@@ -326,24 +479,34 @@ class Calls:
         self.active[cid] = call
         try:
             snapshot = await self.hub.read(node, session, limit=3000, screen=False)
+            receipt = {}
             if self._reply_after(snapshot, marker)["status"] == "missing":
                 if snapshot.get("state") != "idle":
                     raise Refused("the saved session is not idle")
-                await self.hub.send(node, session, self.call_header(cid) + marker + "\n\n" + text)
+                try:
+                    sent = await self.hub.send(node, session, self.call_header(cid) + marker + "\n\n" + text)
+                except (HTTPBadGateway, HTTPConflict) as error:
+                    if _submit_not_attempted(error):
+                        raise Refused("The continuation was not sent. Check the terminal before retrying.") from error
+                    raise
+                receipt = self.submission(sent, internal=True)
+                if "status" in receipt:
+                    call.status = receipt["status"]
+                    return {"call_id": cid, "node": node, "session": session, **receipt}
             result = await self.wait(node, session, marker, timeout)
             call.status, call.reply = result["status"], result.get("reply", "")
-            return {"call_id": cid, "node": node, "session": session, **result}
+            return {"call_id": cid, "node": node, "session": session, **result, **receipt}
         finally:
             self._finish(call)
 
-    async def monitor_task(self, node: str, session: str, cid: str, timeout: int) -> dict:
+    async def monitor_task(self, node: str, session: str, cid: str, timeout: int, *, guidance: str = "") -> dict:
         """Keep waiting for a task's reply after the user answered the agent's prompt in its own UI."""
         target = (node, session)
         self._check_saved_target(cid, target)
-        call = Call(cid, 1, None, target, [target], "", internal=True)
+        call = Call(cid, 1, None, target, [target], "", internal=True, guidance=guidance)
         self.active[cid] = call
         try:
-            result = await self.wait(node, session, self._marker(cid), timeout)
+            result = await self.wait(node, session, self._marker(cid), timeout, run=call)
             call.status, call.reply = result["status"], result.get("reply", "")
             return {"call_id": cid, "node": node, "session": session, **result}
         finally:

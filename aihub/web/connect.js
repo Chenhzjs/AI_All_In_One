@@ -254,24 +254,22 @@ async function openAgentConfig(node) {
   dlg.showModal();
   const base = `/api/setup/nodes/${encodeURIComponent(node)}`;
   let data;
-  const render = () => {
+  const render = (refreshModels) => {
     const presetsOf = (agent) => agent.presets.length ? agent.presets : [];
     const row = (a) => {
       const signed = a.signed_in === true ? `<span class="ok">${ic("check")}signed in</span>`
         : a.signed_in === false ? `<span class="warn">${ic("alert")}not signed in: run <code>${esc(a.agent)}</code> once on ${esc(node)}</span>` : "";
-      const mcp = a.mcp ? `<span class="ok">${ic("check")}connected to AIHub</span>`
+      const checked = Number.isInteger(a.mcp_tools);
+      const mcp = a.mcp ? `<span class="ok">${ic("check")}${checked ? `MCP verified · ${a.mcp_tools} tools` : "MCP configured"}</span>`
         : a.mcp_supported ? `<button type="button" class="btn primary xs" data-ac-mcp="${esc(a.agent)}">Connect to AIHub</button>
-            <small class="muted">${a.mcp_url ? "points at another hub" : "not connected"}</small>`
+            <small class="muted">${!a.mcp_url ? "not connected" : checked ? "Check MCP address, credential and tools" : "points at another hub"}</small>`
         : `<small class="muted">add AIHub's MCP server in its own settings</small>`;
       const defaults = presetsOf(a).map((preset) => {
-        const opts = data.options[preset] || { models: [], efforts: [] }, cur = data.defaults[preset] || {};
-        const sel = (kind, values, value) => `<select data-ac-${kind}="${esc(preset)}"><option value="">${kind === "model" ? "Agent's default model" : "Default effort"}</option>
-          ${[...new Set([...(values || []), ...(value ? [value] : [])])].map((v) => `<option ${v === value ? "selected" : ""}>${esc(v)}</option>`).join("")}</select>`;
         return `<div class="ac-defaults"><span class="muted small">New sessions${presetsOf(a).length > 1 ? ` (${esc(preset)})` : ""}:</span>
-          ${sel("model", opts.models, cur.model)}${opts.efforts?.length ? sel("effort", opts.efforts, cur.effort) : ""}
+          <select data-ac-model="${esc(preset)}" aria-label="Model"></select>
           <button type="button" class="btn ghost xs" data-ac-save="${esc(preset)}">Save</button></div>`;
       }).join("");
-      return `<div class="ac-row"><div class="ac-head"><b>${esc(a.agent)}</b><small class="muted">${esc(a.version)}</small>
+      return `<div class="ac-row"><div class="ac-head"><b>${esc(agentInfo(a).label)}</b><small class="muted">${esc(a.version)}</small>
           <span class="grow"></span><button type="button" class="btn ghost xs danger-t" data-ac-hide="${esc(a.agent)}"
             title="AIHub stops offering ${esc(a.agent)} on ${esc(node)}; the program stays installed">${ic("trash")}Remove</button></div>
         <div class="ac-status">${signed}${mcp}</div>${defaults}</div>`;
@@ -288,13 +286,36 @@ async function openAgentConfig(node) {
           <small class="muted">Run it on ${esc(node)}, then press Rescan agents.</small></details>` : "")
       + (hidden.length ? `<p class="small">Removed from AIHub on ${esc(node)}: ${hidden.map((agent) => `<b>${esc(agent)}</b>
           <button type="button" class="btn ghost xs" data-ac-show="${esc(agent)}">Show again</button>`).join(" ")}</p>` : "")
-      + `<p class="muted small">Connecting registers AIHub's MCP server in the agent's own settings with ${esc(node)}'s token, so its
-         agents can read the work of other agents on a task (task_brief, read_member) and ask each other (ask_agent).
-         Sessions that are already running pick it up when restarted.</p>`;
+      + `<p class="muted small">Connect adds AIHub to the agent's MCP settings. ${data.agents.some(a => Number.isInteger(a.mcp_tools))
+          ? "Verification uses the saved credential to check task and history tools. Check the client’s MCP list before resuming work."
+          : "Check the client's MCP list to verify the tools."} Reload MCP appears only for task terminals that missed the configuration. Save drafts and wait for the terminal to be idle before using it.</p>`;
+    $$("[data-ac-model]", dlg).forEach((model) => {
+      const preset = model.dataset.acModel, row = model.parentElement;
+      const draw = (opts, initial) => {
+        const effort = $("[data-ac-effort]", row);
+        if (!opts.efforts?.length) effort?.remove();
+        else if (!effort) model.insertAdjacentHTML("afterend", `<select data-ac-effort="${esc(preset)}" aria-label="Effort"></select>`);
+        bindModelOptions(row, model, $("[data-ac-effort]", row), opts, initial, true);
+      };
+      draw(data.options[preset] || {}, data.defaults[preset] || {});
+      watchModelOptions(row, node, preset, (opts, raw) => {
+        // Setup's empty values follow the CLI itself, even if the hub has a saved override.
+        data.options[preset] = raw || { ...opts, default_model: opts.cli_default_model ?? opts.default_model,
+          default_effort: opts.cli_default_effort ?? opts.default_effort };
+        draw(data.options[preset]);
+      }, refreshModels);
+    });
     hydrateIcons(dlg);
   };
   const load = async (promise) => {
-    try { data = { ...data, ...(await promise) }; render(); }
+    try {
+      const result = await promise;
+      if (!dlg.open) return false;
+      const opening = !data;
+      data = { ...data, ...result };
+      render(opening);
+      return true;
+    }
     catch (e) { $("#ac-err", dlg).textContent = e.message; }
   };
   await load(api(`${base}/agents`));
@@ -326,8 +347,10 @@ async function openAgentConfig(node) {
     if (save) {
       const preset = save.dataset.acSave;
       const model = $(`[data-ac-model="${CSS.escape(preset)}"]`, dlg)?.value || "", effort = $(`[data-ac-effort="${CSS.escape(preset)}"]`, dlg)?.value || "";
-      await load(post(`${base}/presets/${encodeURIComponent(preset)}/defaults`, { model, effort }));
-      toast(`New ${preset} sessions on ${node}: ${model || "agent's default model"}${effort ? ", " + effort : ""}`);
+      const speed = fastOption(save.closest(".ac-defaults"));
+      if (!await load(post(`${base}/presets/${encodeURIComponent(preset)}/defaults`, { model, effort, ...speed }))) return;
+      const fast = speed.fast == null ? "" : speed.fast ? ", Fast on" : ", Fast off";
+      toast(`New ${preset} sessions on ${node}: ${model ? modelLabel(model, data.options[preset]) : "agent's default model"}${effort ? ", " + effortLabel(effort) : ""}${fast}`);
     }
   });
 }

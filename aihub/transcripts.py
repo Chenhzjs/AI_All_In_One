@@ -3,7 +3,8 @@
 Native agents already persist their conversations; we only parse them:
   * Claude Code: $CLAUDE_CONFIG_DIR|~/.claude/projects/<cwd-encoded>/<session>.jsonl
   * Codex CLI:   $CODEX_HOME|~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl
-Parsing is incremental (byte offset per file) so polling stays cheap.
+  * Antigravity CLI: ~/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript_full.jsonl
+Append-only logs use a byte offset. Antigravity can replace its snapshots as steps complete.
 """
 from __future__ import annotations
 
@@ -11,10 +12,13 @@ import hashlib
 import json
 import os
 import re
+import time
 from functools import lru_cache
 from itertools import islice, zip_longest
 from pathlib import Path
-from uuid import UUID
+from uuid import UUID, uuid4
+
+from . import antigravity, gemini_work
 
 MAX_TEXT = 20000
 MAX_MESSAGES = 300   # default page size callers get when they don't ask for more
@@ -140,6 +144,8 @@ def _clip(s: str) -> str:
 
 
 def _tool_summary(name: str, inp) -> str:
+    if name.endswith(("search_memory", "get_memory", "propose_memory", "write_memory")):
+        return name  # Queries and suggestions do not belong in shared activity summaries.
     if isinstance(inp, dict):
         for k in ("command", "file_path", "path", "pattern", "url", "query", "description"):
             if k in inp:
@@ -169,7 +175,11 @@ def parse_claude_record(d: dict) -> list[dict]:
         return out
     for b in content or []:
         if b.get("type") == "text" and b.get("text", "").strip():
-            out.append({"role": "assistant", "text": _clip(b["text"]), "ts": ts})
+            message = {"role": "assistant", "text": _clip(b["text"]), "ts": ts}
+            # Historical relays must distinguish an interrupted response from a finished turn.
+            if "stop_reason" in d["message"]:
+                message["stop_reason"] = d["message"]["stop_reason"]
+            out.append(message)
         elif b.get("type") == "tool_use":
             out.append({"role": "tool", "text": _tool_summary(b.get("name", "tool"), b.get("input")), "ts": ts})
     return out
@@ -183,7 +193,10 @@ def parse_codex_record(d: dict) -> list[dict]:
         if p.get("type") == "user_message" and p.get("message"):
             return [{"role": "user", "text": _clip(p["message"]), "ts": ts}]
         if p.get("type") == "agent_message" and p.get("message"):
-            return [{"role": "assistant", "text": _clip(p["message"]), "ts": ts}]
+            message = {"role": "assistant", "text": _clip(p["message"]), "ts": ts}
+            if p.get("phase") in ("commentary", "final_answer"):
+                message["phase"] = p["phase"]
+            return [message]
     elif t == "response_item" and p.get("type") in ("function_call", "custom_tool_call", "local_shell_call"):
         args = p.get("arguments") or p.get("input") or p.get("action")
         if isinstance(args, str):
@@ -222,7 +235,9 @@ def parse_codex_desktop_record(d: dict) -> list[dict]:
 
 
 def _codex_tui_source(meta: object) -> bool:
-    return isinstance(meta, dict) and meta.get("source") == "vscode" and meta.get("originator") == "codex-tui"
+    # The app-server-backed TUI identifies itself as cli in newer releases and vscode in older ones.
+    return (isinstance(meta, dict) and meta.get("originator") == "codex-tui"
+            and meta.get("source") in ("cli", "vscode"))
 
 
 def _parse_codex_tui_record(record: dict) -> list[dict]:
@@ -238,7 +253,38 @@ def _parse_codex_tui_record(record: dict) -> list[dict]:
                                               and not message["text"].lstrip().startswith(_SKIP_USER_PREFIXES))]
 
 
-PARSERS = {"claude": parse_claude_record, "codex": parse_codex_record,
+def _agy_text(record: dict) -> dict | None:
+    """Only explicit user requests and the model's public response text belong in Chat."""
+    text = record.get("content")
+    if not isinstance(text, str) or not text.strip():
+        return None
+    kind = record.get("type"), record.get("source")
+    if kind == ("USER_INPUT", "USER_EXPLICIT"):
+        role = "user"
+        if text.lstrip().startswith("<USER_REQUEST>"):
+            request, end, _ = text.lstrip()[len("<USER_REQUEST>"):].rpartition("</USER_REQUEST>")
+            if not end:
+                return None
+            text = request.strip("\r\n")
+        else:
+            text = text.partition("<ADDITIONAL_METADATA>")[0].partition("<USER_SETTINGS_CHANGE>")[0].rstrip()
+    elif kind == ("PLANNER_RESPONSE", "MODEL"):
+        role = "assistant"
+    else:
+        return None
+    if not text.strip():
+        return None
+    stamp = record.get("created_at")
+    return {"role": role, "text": _clip(text), "ts": stamp if isinstance(stamp, str) else None}
+
+
+def parse_agy_record(record: dict) -> list[dict]:
+    if isinstance(record, dict) and record.get("status") == "DONE" and (message := _agy_text(record)):
+        return [message]
+    return []
+
+
+PARSERS = {"claude": parse_claude_record, "codex": parse_codex_record, "agy": parse_agy_record,
            "codex_desktop": parse_codex_desktop_record}
 
 
@@ -301,6 +347,67 @@ class Transcript:
         return page(self.messages, self.base, **kw)
 
 
+class AntigravityTranscript(Transcript):
+    """Cache a native step snapshot. The CLI may rewrite a step or the entire JSONL file."""
+
+    def __init__(self, path: Path):
+        super().__init__(path, "agy")
+        self.signature = None
+        self.draft = self.activity = ""
+        self.work = {}
+        self.revision = uuid4().hex
+
+    def page(self, **kw) -> dict:
+        result = super().page(**kw)
+        result["messages_revision"] = self.revision
+        gemini_work.add_to_page(self.work, result, kw.get("since"))
+        return result
+
+    def refresh(self) -> list[dict]:
+        thread = antigravity.thread_id(self.path)
+        row = antigravity.lookup(thread) if thread else None
+        if not row or row["path"] != str(self.path):
+            raise ValueError("The selected Antigravity conversation is unavailable")
+        self.title = row["title"]
+        stat = self.path.stat()
+        signature = stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+        if signature == self.signature:
+            return self.messages
+        steps, work = {}, gemini_work.WorkLog()
+        latest = -1
+        draft = ""
+        with self.path.open("rb") as stream:
+            if not os.path.samestat(stat, os.fstat(stream.fileno())):
+                raise ValueError("The Antigravity transcript changed while opening")
+            for record in _loads(line for line in stream if line.endswith(b"\n")):
+                if not isinstance(record, dict):
+                    continue
+                index = record.get("step_index")
+                if type(index) is not int or index < 0:
+                    continue
+                message = _agy_text(record)
+                status = record.get("status")
+                if status == "DONE" and message:
+                    steps[index] = message
+                work.add(index, record)
+                planner = record.get("source") == "MODEL" and record.get("type") == "PLANNER_RESPONSE"
+                if index >= latest and (planner or (message and message["role"] == "user")
+                                        or record.get("type") == "ERROR_MESSAGE"):
+                    latest = index
+                    draft = (message["text"] if planner and message and index not in steps
+                             and status in gemini_work.ACTIVE else "")
+        turns, self.activity = work.build(thread, steps)
+        snapshot = [steps[key] for key in sorted(steps)]
+        # since=N alone cannot detect an in-place correction of an earlier step.
+        if snapshot[self.base:self.base + len(self.messages)] != self.messages:
+            self.revision = uuid4().hex
+        self.messages = snapshot[-MAX_KEEP:]
+        self.base = len(snapshot) - len(self.messages)
+        self.work = {pos: turn for pos, turn in turns.items() if pos >= self.base}
+        self.draft, self.signature, self.offset = draft, signature, stat.st_size
+        return self.messages
+
+
 class CodexConversation(Transcript):
     """The display-only cursor for a single verified Codex rollout."""
 
@@ -308,6 +415,7 @@ class CodexConversation(Transcript):
         super().__init__(path, "codex_desktop")
         self.source_identity = identity
         self.active_turn: str | None = None
+        self.turn_start = 0
 
     def _append_record(self, record: dict) -> None:
         payload = record.get("payload")
@@ -316,6 +424,7 @@ class CodexConversation(Transcript):
             if isinstance(turn, str) and turn:
                 if event == "task_started":
                     self.active_turn = turn
+                    self.turn_start = self.base + len(self.messages)
                 elif event in ("task_complete", "turn_aborted") and turn == self.active_turn:
                     self.active_turn = None
         for message in parse_codex_desktop_record(record):
@@ -357,8 +466,8 @@ _cache: dict[str, Transcript] = {}
 def read(path: Path, kind: str) -> Transcript:
     key = str(path)
     tr = _cache.get(key)
-    if tr is None:
-        tr = _cache[key] = Transcript(path, kind)
+    if tr is None or tr.kind != kind:
+        tr = _cache[key] = AntigravityTranscript(path) if kind == "agy" else Transcript(path, kind)
     tr.refresh()
     return tr
 
@@ -533,9 +642,9 @@ def _loads(lines):
 def conversation_parts(conversation: object) -> tuple[str, str]:
     if isinstance(conversation, str):
         agent, _, thread_id = conversation.partition(":")
-        if agent in {"claude", "codex"} and _is_canonical_uuid(thread_id):
+        if agent in {"claude", "codex", "agy"} and _is_canonical_uuid(thread_id):
             return agent, thread_id
-    raise ValueError("Expected a Claude Code or Codex conversation with a canonical UUID")
+    raise ValueError("Expected a CLI conversation with a canonical UUID")
 
 
 def _claude_meta(p: Path) -> dict:
@@ -559,7 +668,7 @@ def _claude_meta(p: Path) -> dict:
             "prompt": _first_user_text(recs, parse_claude_record)[:300]}
 
 
-def _codex_meta(p: Path) -> dict:
+def _codex_meta(p: Path, *, prompt_limit: int | None = 300) -> dict:
     head, _ = _head_tail(p, tail=0)
     recs = [d for d in _loads(head) if isinstance(d, dict)]
     meta = next((d.get("payload") or {} for d in recs if d.get("type") == "session_meta"), {})
@@ -577,10 +686,12 @@ def _codex_meta(p: Path) -> dict:
     parse = _parse_codex_tui_record if tui else parse_codex_record
     return {"agent": "codex", "id": thread_id or p.stem.split("-", 1)[-1], "cwd": cwd,
             "conversation": f"codex:{thread_id}" if local else "",
-            "title": None, "prompt": _first_user_text(recs, parse)[:300]}
+            "title": None, "prompt": _first_user_text(recs, parse)[:prompt_limit]}
 
 
 def _conversation_root(agent: str) -> Path:
+    if agent == "agy":
+        return antigravity.home() / "brain"
     return ((claude_home() / "projects") if agent == "claude" else (codex_home() / "sessions")).resolve()
 
 
@@ -588,6 +699,17 @@ def _history_meta(path: Path, agent: str, stat, codex_titles: dict | None = None
     key = str(path)
     signature = (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size)
     cached = _meta_cache.get(key)
+    if agent == "agy":
+        thread = antigravity.thread_id(path)
+        row = antigravity.lookup(thread) if thread else None
+        if not row or row["path"] != key:
+            raise ValueError("The Antigravity transcript does not match its native index")
+        if not cached or cached[0] != signature:
+            head, _ = _head_tail(path, tail=0)
+            prompt = _first_user_text(_loads(head), parse_agy_record)[:300]
+            cached = _meta_cache[key] = (signature, {"prompt": prompt})
+        return {k: row[k] for k in ("id", "agent", "conversation", "cwd", "title", "path")} | {
+            "prompt": cached[1]["prompt"], "mtime": stat.st_mtime, "size": stat.st_size}
     if not cached or cached[0] != signature:
         meta = _claude_meta(path) if agent == "claude" else _codex_meta(path)
         cached = _meta_cache[key] = (signature, meta)
@@ -601,6 +723,12 @@ def _history_meta(path: Path, agent: str, stat, codex_titles: dict | None = None
 def resolve_conversation(conversation: str) -> dict:
     """Find one exact local CLI transcript without loading or resuming an agent."""
     agent, thread_id = conversation_parts(conversation)
+    if agent == "agy":
+        row = antigravity.lookup(thread_id)
+        if not row:
+            raise ValueError("Could not identify one exact local Antigravity conversation")
+        path = Path(row["path"])
+        return _history_meta(path, agent, path.stat())
     root = _conversation_root(agent)
     pattern = f"*/{thread_id}.jsonl" if agent == "claude" else f"*/*/*/rollout-*-{thread_id}.jsonl"
     matches = []
@@ -618,6 +746,49 @@ def resolve_conversation(conversation: str) -> dict:
     return matches[0]
 
 
+def codex_task_launch(marker: str, cwd: str, created: int) -> dict | None:
+    """Find a unique, verified main CLI log with this launch marker in the first user message."""
+    if not marker or created <= 0:
+        return None
+    root = _conversation_root("codex")
+    # Bound the scan, including midnight rollover and CLI builds using UTC directories.
+    days = {time.strftime("%Y/%m/%d", clock(when)) for clock in (time.localtime, time.gmtime)
+            for when in (created, created + 180)}
+    matches = []
+    for day in days:
+        for path in (root / day).glob("rollout-*.jsonl"):
+            try:
+                st = path.stat()
+                if (st.st_mtime < created - 1 or path.resolve() != path
+                        or not created - 1 <= getattr(st, "st_birthtime", created) <= created + 180):
+                    continue
+                meta = _history_meta(path, "codex", st)
+                if not (meta["conversation"] and meta["prompt"].startswith(marker)
+                        and os.path.samefile(meta["cwd"], cwd)):
+                    continue
+                matches.append(conversation_from_path(str(path)))
+                if len(matches) > 1:
+                    return None
+            except (OSError, ValueError, KeyError):
+                continue
+    return matches[0] if matches else None
+
+
+def codex_pinned_launch(meta: dict, created: int, prompt: str) -> bool:
+    """A legacy launch has no random marker. Check its full first turn and reject ambiguous previews."""
+    brief = meta.get("prompt", "")
+    if not 160 <= len(prompt) <= MAX_TEXT or not brief or not prompt.startswith(brief):
+        return False
+    match = codex_task_launch(brief, meta["cwd"], created)
+    if not match or match["path"] != meta["path"] or match["conversation"] != meta["conversation"]:
+        return False
+    try:
+        full = _codex_meta(Path(match["path"]), prompt_limit=None)
+    except (ValueError, OSError):
+        return False
+    return full["conversation"] == match["conversation"] and full["prompt"] == prompt
+
+
 def conversation_from_path(path: str) -> dict:
     agent = kind_of(path)
     if agent is None:
@@ -630,10 +801,15 @@ def conversation_from_path(path: str) -> dict:
     return verified
 
 
-def history(limit: int = 100) -> list[dict]:
-    """Past Claude Code and Codex sessions on this machine, newest first."""
-    files = [(p, "claude") for p in _conversation_root("claude").glob("*/*.jsonl")]
-    files += [(p, "codex") for p in _conversation_root("codex").glob("*/*/*/rollout-*.jsonl")]
+def history(limit: int = 100, agent: str | None = None) -> list[dict]:
+    """Past CLI sessions, newest first. Select the provider before applying the scan limit."""
+    files = []
+    if agent in (None, "claude"):
+        files += [(p, "claude") for p in _conversation_root("claude").glob("*/*.jsonl")]
+    if agent in (None, "codex"):
+        files += [(p, "codex") for p in _conversation_root("codex").glob("*/*/*/rollout-*.jsonl")]
+    if agent in (None, "agy"):
+        files += [(Path(row["path"]), "agy") for row in antigravity.catalog().values()]
     stats = []
     for p, kind in files:
         try:
@@ -661,7 +837,9 @@ def history(limit: int = 100) -> list[dict]:
 
 
 def kind_of(path: str) -> str | None:
-    """'claude' / 'codex' if path is a session log under this machine's agent homes, else None."""
+    """Identify a local session log under an agent's own home directory."""
+    if (thread := antigravity.thread_id(path)) and antigravity.lookup(thread):
+        return "agy"
     p = Path(path).resolve()
     if (claude_home() / "projects").resolve() in p.parents and p.suffix == ".jsonl":
         return "claude"

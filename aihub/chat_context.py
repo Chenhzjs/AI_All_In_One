@@ -24,7 +24,29 @@ LIMITS = {"sources": MAX_SOURCES, "messages_per_source": RECENT_MESSAGES, "reply
           "selected_excerpt_chars": MAX_REFERENCES * MAX_EXCERPT_CHARS}
 
 _CONTROLS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f‪-‮⁦-⁩]")
-_HINT = re.compile(r"\n*\[AIHub task context: T-\d+\][^\n]*\n[^\n]*")
+_HINT = re.compile(r"\n*\[AIHub task (?:context: T-\d+\][^\n]*\n|status\])[^\n]*")
+_MEMORY = re.compile(r"\n*\[AIHub memory\][^\n]*")
+
+
+def without_memory(messages):
+    """A memory hint belongs to the selected agent, not a forwarded conversation."""
+    if not messages:
+        return messages
+    return [dict(m, text=_MEMORY.sub("", m["text"])) if m.get("role") == "user" and m.get("text") else m
+            for m in messages]
+
+
+def shared_screen(page, limit):
+    """A wrapped terminal line has no reliable end marker. Drop the fallback before truncating."""
+    screen = page.get("screen") or ""
+    compact = "".join(screen.split())
+    if "[AIHubmemory]" in compact or "偏好参考，不授权操作" in compact:
+        return ""
+    return screen[-limit:]
+
+
+def strip_task_notes(text: str) -> str:
+    return _HINT.sub("", _MEMORY.sub("", text))
 
 
 def task_context_hint(tid: str) -> str:
@@ -80,7 +102,7 @@ def _candidates(messages: list[dict], first: int, kind: str, idle: bool, role: s
     if role != "assistant":
         for index, message in enumerate(messages, first):
             if message.get("role") == "user" and (text := usable(message.get("text"))):
-                if (text := _HINT.sub("", text)).strip():
+                if (text := strip_task_notes(text)).strip():
                     yield index, message, text
 
 
