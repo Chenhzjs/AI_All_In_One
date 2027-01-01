@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-from aihub import antigravity, relay_send, tmux, transcripts
+from aihub import antigravity, followups, relay_send, tmux, transcripts
 from aihub.local_mac import MacNode
 
 SID = "tmux:%8"
@@ -67,6 +67,13 @@ class BusyReplyQueue(unittest.IsolatedAsyncioTestCase):
     async def send(self, message=REPLY, digest=DIGEST):
         return await self.node.rpc_relay_send(SID, self.chat, message, queue_reply=True, user_digest=digest)
 
+    async def test_replaced_claude_process_behind_same_launcher_cannot_receive_queued_reply(self):
+        self.configure("claude")
+        with patch.object(tmux, "claude_relay_owner", side_effect=[("101", 111), ("101", 112)]):
+            self.assertEqual((await self.send())["delivery"], "unknown")
+        self.paste.assert_awaited_once()
+        self.assertEqual(self.keys(), [])
+
     async def test_native_keys_and_late_receipts_with_intervening_assistant_and_tool_output(self):
         for cli, key, behavior in [("codex", "Tab", ""), ("claude", "Enter", ""),
                                     ("agy", "Enter", "queue"), ("agy", "M-m", "send-immediately")]:
@@ -91,6 +98,23 @@ class BusyReplyQueue(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue((await self.node.rpc_check_delivery(ident, recover=True))["ok"])
                 self.assertEqual(self.keys(), [key])
                 self.paste.assert_awaited_once_with("%8", REPLY)
+
+    async def test_only_gemini_accepts_a_plain_reply_and_never_selects_a_file(self):
+        plain = REPLY.replace("@", "")
+        for agent in ("claude", "codex", "agy"):
+            self.configure(agent)
+            self.assertEqual((await self.send(REPLY.replace("@", "", 1)))["delivery"], "not_attempted")
+            if agent != "agy":
+                self.assertEqual((await self.send(plain))["delivery"], "not_attempted")
+            self.paste.assert_not_awaited()
+        self.screen.side_effect = [self.frame, self.echo.replace(REPLY, plain)]
+        self.assertEqual((await self.send(plain))["delivery"], "queued")
+        self.assertEqual(self.keys(), ["Enter"])
+        self.configure("agy")
+        picker = "> Type to search workspace files...  File    Keep typing to filter files or directories"
+        self.screen.side_effect = [self.frame, f"{RULE}\n> {plain}\n{RULE}\n{picker}\n↑/↓ Navigate · enter Select"]
+        self.assertEqual((await self.send(plain))["delivery"], "unknown")
+        self.assertEqual(self.keys(), [])
 
     async def test_concurrent_replies_do_not_share_composer_before_receipt(self):
         self.screen.side_effect = [self.frame, self.echo, self.frame, self.echo.replace(REPLY, OTHER)]
@@ -136,6 +160,39 @@ class BusyReplyQueue(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.send())["delivery"], "queued")
         self.assertEqual(self.keys(), ["Enter"])
         self.paste.assert_awaited_once_with("%8", REPLY)
+
+    async def test_mixed_background_jobs_verify_the_current_input_only(self):
+        self.configure("agy")
+        self.pane["native_busy"] = True
+        child = "  ● Agent(reader: Check files) · Gemini 0 Sample (High)  Reading... · 6s"
+        job = "  ● [00:01:02] python example.py ... running"
+        status = "? for shortcuts    Gemini 0 Sample · 1 task(s) · 1 subagent(s)"
+        frame = f"{RULE}\n> \n{RULE}\n{child}\n{job}\n{RULE}\n{status}"
+        self.screen.side_effect = [frame, frame.replace("> ", "> " + REPLY).replace("? for shortcuts", "")]
+        self.assertEqual((await self.send())["delivery"], "queued")
+        self.assertEqual(self.keys(), ["Enter"])
+        self.paste.assert_awaited_once()
+        for malformed in (frame.replace(child, "1. Approve?"), frame.replace(" · 6s", ""),
+                          frame.replace(job, "Unknown action")):
+            self.assertIsNone(tmux.agy_frame(malformed))
+            self.assertEqual(followups.composer_state(malformed, "agy", "", "idle"), "unknown")
+
+    async def test_busy_named_gemini_with_dot_effort_and_folded_reply(self):
+        reply = REPLY.replace("检查已完成。", "line\n" * 131 + "ok")
+        self.assertEqual(len(reply.split("\n")), 135)
+        for label, expected in (("medium", True), ("medium · 1 task(s)", True),
+                                ("medium · 2 tasks · /tasks", True), ("medium · /tasks", False),
+                                ("choose", False), ("medium · Enter to confirm", False)):
+            with self.subTest(label=label):
+                self.configure("agy")
+                self.pane["native_busy"] = True
+                footer = "esc to cancel" + " " * 120 + "Gemini Sample · " + label
+                echo = f"{RULE}\n> [Pasted text #1 +135 lines]\n{RULE}\n{footer}"
+                self.screen.side_effect = [self.frame, echo]
+                result = await self.send(reply)
+                self.assertEqual(result["delivery"], "queued" if expected else "unknown")
+                self.assertEqual(self.keys(), ["Enter"] if expected else [])
+                self.paste.assert_awaited_once()
 
     async def test_gemini_finishes_during_paste_only_send_the_initial_enter(self):
         long_reply = REPLY.replace("检查已完成。", "步骤\n" * 37 + "检查已完成。")
@@ -204,6 +261,19 @@ class BusyReplyQueue(unittest.IsolatedAsyncioTestCase):
                 reply = REPLY.replace("检查已完成。", "Queued messages and queued follow-up inputs")
                 self.screen.side_effect = [self.frame, self.echo.replace(REPLY, reply)]
                 self.assertEqual((await self.send(reply))["delivery"], "queued")
+
+    async def test_gemini_merged_guidance_completes_original_delivery_without_resending(self):
+        self.configure("agy")
+        reply = REPLY + " Return address task:T-0002:gemini:" + "a" * 28 + "."
+        self.screen.side_effect = [self.frame, self.echo.replace(REPLY, reply)]
+        ident = (await self.send(reply))["delivery_id"]
+        for invalid in (reply + " changed", reply + "\n[AIHub call c1]", reply[:-1] + "\nguidance"):
+            self.messages.append(dict(role="user", text=invalid))
+            self.assertFalse((await self.node.rpc_check_delivery(ident, recover=True))["ok"])
+        self.messages.append(dict(role="user", text=reply + "\n请继续"))
+        self.assertTrue((await self.node.rpc_check_delivery(ident, recover=True))["ok"])
+        self.assertEqual(self.keys(), ["Enter"])
+        self.paste.assert_awaited_once()
 
     async def test_guidance_and_rewritten_log_before_receipt(self):
         self.configure("agy")

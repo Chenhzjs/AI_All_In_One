@@ -310,10 +310,19 @@ class IsolationTest(unittest.IsolatedAsyncioTestCase):
         node.cfg = dict(self.cfg, claude_binary="fixture", claude_mcp_file=self.data / "adapter/mcp.json",
                         claude_isolation_flag="--example-mode")
         node.presets = {"claude": "claude --mcp-config /unused"}
+        node.start_permissions = self.hub.start_permissions
+        node.start_permissions["claude"].save("full")
         cwd = self.launched[0]["cwd"]
-        with patch.object(tmux, "launch", new=AsyncMock()) as launch:
+        with patch.object(tmux, "launch", new=AsyncMock(return_value={})) as launch:
+            with self.assertRaises(ValueError):
+                await node.rpc_launch("claude", cwd, isolation_id=sid, permissions="full")
+            with self.assertRaises(ValueError):
+                await self.hub.launch("mac", "claude", isolated=True, project="demo", permissions="full")
+            launch.assert_not_awaited()
             await node.rpc_launch("claude", cwd, isolation_id=sid, model="sonnet", effort="high")
             args = shlex.split(launch.await_args.args[0])
+            self.assertNotIn("--permission-mode", args)
+            self.assertNotIn("bypassPermissions", args)
             self.assertEqual(args[args.index("--tools") + 1], "")
             self.assertEqual(args[args.index("--mcp-config") + 1], str(self.iso.base / sid / "mcp.json"))
             self.assertNotIn("/unused", args)
@@ -327,7 +336,7 @@ class IsolationTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 await node.rpc_launch("claude", str(self.project), isolation_id=sid)
             await node.rpc_launch("claude", str(self.project))
-            self.assertEqual(launch.await_args.args[0], node.presets["claude"])
+            self.assertEqual(launch.await_args.args[0], node.presets["claude"] + " --permission-mode bypassPermissions")
             launch.reset_mock()
             node.cfg.pop("claude_isolation_flag")
             with self.assertRaises(ValueError):

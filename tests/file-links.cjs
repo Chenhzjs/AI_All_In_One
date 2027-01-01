@@ -19,7 +19,8 @@ const pageOf=text=>({messages:[{role:'assistant',ts:new Date().toISOString(),tex
 const reference={id:'ref',title:'An earlier chat',source:'desktop',revision:'one',lineage:'x',mtime:Date.now()/1000};
 const responses={
   '/api/nodes':[{name:'mac',workspace:'/my work',os:'macos',presets:[],tmux:true,codex_history:true,gui:[]}],
-  '/api/hub':{network:false,desktop_apps:false},'/api/tasks':[task],'/api/projects':[],
+  '/api/hub':{network:false,desktop_apps:false,tracked_artifacts:true},'/api/tasks':[task],'/api/projects':[],
+  '/api/tracked-artifacts':{items:[]},
   '/api/calls':{active:[],recent:[]},'/api/fs':{items:[],path:''},'/api/settings/translation':{enabled:false},
   '/api/tasks/T-0003/chats':{participants:[member],linked_chats:[reference]},
   '/api/tasks/T-0003/linked-chats':{items:[reference]},
@@ -31,7 +32,14 @@ const fixture={
   ['/fs/'+nested+'/README.md']:'# Read this\n\n[More](../more/中文 (2).md#details)',
   ['/fs/'+nested+'/界面 清单.md']:'## Checklist',
   ['/fs/'+project+'/more/中文 (2).md']:'# Details\n\nNested content',
-  '/fs/projects/other/README.md':'# Correct directory'
+  '/fs/projects/other/README.md':'# Correct directory',
+  ['/fs/'+nested+'/Diagram.excalidraw']:JSON.stringify({type:'excalidraw',elements:[
+    {type:'rectangle',x:0,y:0,width:180,height:80,strokeColor:'url(https://blocked.invalid)'},
+    {type:'text',x:10,y:10,width:160,height:25,text:'测试<script>test</script>'},
+    {type:'ellipse',x:28,y:20,width:12,height:12,isDeleted:true},
+    {type:'arrow',x:180,y:40,width:120,height:0,points:[[0,0],[120,0]],endArrowhead:'arrow'},
+    {type:'image',x:320,y:40,width:120,height:70}
+  ]})
 };
 async function run(browser,phone){
   const context=await browser.newContext({serviceWorkers:'block',colorScheme:phone?'dark':'light',
@@ -133,6 +141,24 @@ async function run(browser,phone){
     const preview=await chat.getByText('运行说明').getAttribute('href');
     await page.goto(origin+'/'+preview);
     await dialog.getByText('Read this').waitFor();
+    await close();
+    await page.evaluate(rel=>previewFile(rel),nested+'/Diagram.excalidraw');
+    const svg=dialog.getByRole('img',{name:'Excalidraw preview'});
+    await svg.waitFor();
+    assert.equal(await svg.locator('rect').count(),1);
+    assert.equal(await svg.locator('script,ellipse,image,[stroke*="url"]').count(),0);
+    assert.equal(await svg.locator('polyline').count(),2);
+    assert.equal(await svg.locator('text').textContent(),'测试<script>test</script>');
+    await dialog.getByText(/1 omitted/).waitFor();
+    const width=async()=> (await svg.boundingBox()).width;
+    const fit=await width();
+    await dialog.getByRole('button',{name:'Zoom in'}).click();
+    assert(await width()>fit && fit>0);
+    await dialog.getByRole('button',{name:'Fit drawing'}).click();
+    assert.equal(await width(),fit);
+    await dialog.locator('[data-track-file]').click();
+    await page.locator('#track-rel').waitFor();
+    assert.equal(await page.locator('#track-rel').inputValue(),nested+'/Diagram.excalidraw');
     assert.deepEqual(errors,[]);
     console.log(phone?'mobile':'desktop','OK: ZIP, HTML sandbox, nested Markdown, Unicode, task, linked chat, safe URLs and deep links');
   }finally{await context.close()}

@@ -40,7 +40,7 @@ class IsolatedRelayTest(unittest.IsolatedAsyncioTestCase):
                                 participants=AsyncMock(return_value=self.members),
                                 _member=AsyncMock(side_effect=lambda tid, id: next(r for r in self.members if r["id"] == id)),
                                 _live=AsyncMock(return_value=(conn, "idle", "mock")), _snapshot=snapshot,
-                                _busy=lambda row: False, _sending={})
+                                _busy=lambda row: False, reserves=lambda node, session: False, _sending={})
         self.hub = SimpleNamespace(task_chats=chats, root=self.data, nodes={"mac": conn},
                                    runner=SimpleNamespace(phase_for=lambda task: None), changed=lambda: None,
                                    send=AsyncMock(), read=AsyncMock(return_value={"state": "idle"}))

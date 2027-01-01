@@ -1,0 +1,58 @@
+/* Side questions borrow the flow column. Keep the primary chat mounted and scrollable. */
+#session:has(#s-btw:not([hidden])) { position:relative; }
+#session:has(#s-btw:not([hidden])) :is(.flow-layout,.flow-main) { display:flex; }
+.btw-toggle.btn { flex:none; padding-inline:9px; font-size:12px; letter-spacing:.015em; }
+.btw-toggle[aria-expanded=true] { color:var(--accent); border-color:var(--accent-line); background:var(--accent-soft); }
+.btw { flex:0 0 clamp(352px,28vw,466px); display:flex; flex-direction:column; min-height:0; min-width:0;
+  background:var(--panel); color:var(--fg); border-left:1px solid var(--line); overflow:hidden; }
+.btw[hidden], .btw [hidden] { display:none; }
+.btw-head { display:flex; gap:10px; align-items:center; padding:13px 13px 13px 17px; border-bottom:1px solid var(--line); }
+.btw-head>div { min-width:0; }
+.btw-head>div>div { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.btw-head strong { font-size:15px; font-weight:650; }
+.btw-head code { margin-left:auto; font:12px var(--mono); color:var(--fg-2); background:var(--bg); border-radius:5px; padding:3px 7px; }
+.btw-thread { flex:1 1 0; min-height:0; overflow:auto; overscroll-behavior:contain; padding:16px 17px;
+  font-size:14px; line-height:1.6; overflow-wrap:anywhere; scrollbar-width:thin; }
+.btw-intro { padding:clamp(8px,6vh,64px) 0 20px; margin:auto; max-width:250px; display:grid; justify-items:center; gap:6px; text-align:center; }
+.btw-intro svg { width:28px; height:28px; margin-bottom:6px; color:var(--accent); }
+.btw-intro span, [data-btw-status] { font-size:12.5px; color:var(--muted); }
+[data-btw-question], [data-btw-answer] { margin-bottom:17px; white-space:pre-wrap; }
+[data-btw-question] { margin-left:auto; width:fit-content; max-width:90%; padding:9px 13px; background:var(--user); border-radius:16px 16px 3px 16px; }
+.btw .btw-error { color:var(--danger); }
+.btw [data-btw-forward] { margin:0 0 10px; color:var(--accent); }
+.btw:has(.btw-transfer:not([hidden])) :is(.btw-thread,.btw-keys,.btw-form) { display:none; }
+.btw-transfer { display:flex; flex:1; flex-direction:column; min-height:0; overflow:auto;
+  gap:10px; padding:16px 16px max(16px,env(safe-area-inset-bottom)); overflow-wrap:anywhere; }
+.btw-transfer strong { font-size:15px; line-height:1.4; }
+.btw-transfer small { font-size:12.5px; line-height:1.5; }
+.btw-transfer textarea { flex:1; width:100%; min-height:110px; resize:none; background:var(--panel);
+  font-size:14px; line-height:1.6; padding:11px; border:1px solid var(--line-2);
+  border-radius:12px; overscroll-behavior:contain; }
+.btw-transfer textarea:focus { outline:0; border-color:var(--accent-line); box-shadow:0 0 0 3px var(--accent-soft); }
+.btw-transfer>div { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
+.btw-transfer [data-btw-count] { margin-right:auto; font-variant-numeric:tabular-nums; }
+.btw-keys { display:flex; flex-wrap:wrap; gap:6px; margin:4px 14px 10px; }
+.btw-keys button { min-height:29px; min-width:29px; }
+.btw-form { margin:0 14px max(14px,env(safe-area-inset-bottom)); border:1px solid var(--line-2); border-radius:14px; box-shadow:var(--shadow-1); }
+.btw-form:focus-within { border-color:var(--accent-line); box-shadow:0 0 0 3px var(--accent-soft); }
+.btw-form textarea { width:100%; background:none; display:block; resize:none; min-height:0; height:66px; color:var(--fg);
+  outline:none; border:none; padding:11px 12px 6px; font:inherit; box-shadow:none; }
+.btw-form>div { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:4px 8px 8px 12px; }
+@media (min-width:1210px) and (max-width:1450px) {
+  #tp:has(#tp-btw:not([hidden])) .tp-head .lbl { display:none; }
+  #tp:has(#tp-btw:not([hidden])) .c-row { flex-wrap:wrap; }
+}
+@media (max-width:1209px) {
+  .btw { position:absolute; inset:0 0 0 auto; width:min(410px,100%); z-index:20; box-shadow:-10px 0 30px #0f172a18; }
+}
+@media (max-width:900px) {
+  .tp-head .btw-toggle { order:2; }
+  .btw-head .icon-btn { width:36px; height:36px; }
+  .btw-form textarea, .btw-transfer textarea { font-size:16px; }
+  .btw-keys button { min-height:34px; min-width:34px; }
+}
+@media (max-width:500px) {
+  .btw { width:100%; border:0; }
+  .sbar:has(.btw-toggle:not(.hidden)) { flex-wrap:wrap; }
+  .sbar:has(.btw-toggle:not(.hidden)) .lbl { display:none; }
+}

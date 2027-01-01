@@ -34,12 +34,15 @@ async function run(browser, phone) {
   }
   const errors = [], increments = [];
   const keyAgy = '/api/nodes/mac/sessions/'+agy.session;
+  const keyPeer = '/api/nodes/mac/sessions/'+members[0].session;
   const live = api[keyAgy];
   const setState = value => { live.state = agy.state = sessions[1].state = value; };
   setState('busy');
   Object.assign(live,{transcript:'log',messages_revision:1,activity:'1 tool call · Read file',
     screen:'Should stay in terminal',draft:'',messages:[]});
   let fail = false, hold = false, release;
+  let slowPeer, releasePeer, slowTail, releaseTail, rosterReads = 0, replaceSession = false;
+  let peerReads = 0, unchangedTopics = 0;
   const pending = new Promise(resolve => { release = resolve; });
   page.on('pageerror',e => errors.push(e.message));
   await context.route('**/*',async route => {
@@ -66,11 +69,21 @@ async function run(browser, phone) {
           increments.push(Number(since));
           if (hold) await pending;
         }
-        const first = Number(since);
+        const first = !scoped && replaceSession ? 0 : Number(since);
         return answer({...live,first,total:live.messages.length,messages:live.messages.slice(first)});
       }
       if (Object.hasOwn(api,key)) {
-        if (key.includes('/sessions/') && url.searchParams.has('since')) errors.push('Idle read '+key);
+        if (key === '/api/tasks/T-0002/chats') {
+          ++rosterReads;
+          if (api[key].discussion && url.searchParams.get('discussion_since') === 'test.12.1') {
+            ++unchangedTopics;
+            return answer({...api[key],discussion:{unchanged:true}});
+          }
+        }
+        if (key === keyPeer && url.searchParams.has('task_id')) ++peerReads;
+        if (key === keyPeer && slowPeer) await slowPeer;
+        if (key === keyPeer && slowTail && url.searchParams.has('since')) await slowTail;
+        else if (key.includes('/sessions/') && url.searchParams.has('since')) errors.push('Idle read '+key);
         return answer(api[key]);
       }
     }
@@ -84,6 +97,57 @@ async function run(browser, phone) {
     await page.goto(origin+'/#t/T-0002',{waitUntil:'domcontentloaded'});
     await assertText('#tp-chat .live-activity',live.activity);
     assert.doesNotMatch(await page.innerText('#tp-chat'),/Ready|Should stay/);
+    // Reuse a verified idle peer, while still polling older nodes with no revision.
+    const peer = members[0], peerPage = api[keyPeer], roster = api['/api/tasks/T-0002/chats'];
+    peer.transcript_revision = 'a'.repeat(24);
+    Object.assign(peerPage,{transcript:'peer-log',messages:[{role:'assistant',text:'Idle one',ts:201}],total:1});
+    roster.discussion = {enabled:true,current:{id:'test',updated:'12',state:'done',topic:'Retained topic',
+      members:[{id:peer.id,handle:peer.handle,agent:peer.agent}],messages:[],round:1}};
+    await refresh();
+    const baseline = peerReads;
+    await refresh();
+    assert.equal(peerReads,baseline);
+    assert.ok(unchangedTopics);
+    assert.equal(await page.locator('#tp-discuss-open b').innerText(),'Retained topic');
+    peerPage.messages[0].text = 'Idle two';
+    peer.transcript_revision = 'b'.repeat(24);
+    await refresh();
+    assert.equal(peerReads,baseline+1);
+    assert.match(await page.innerText('#tp-chat'),/Idle two/);
+    peer.delivery = {state:'pending'};
+    await refresh();
+    delete peer.delivery;
+    await refresh();
+    assert.equal(peerReads,baseline+3);
+    peer.state = 'offline';
+    await refresh();
+    peer.state = 'idle';
+    await refresh();
+    assert.equal(peerReads,baseline+4);
+    await page.evaluate(() => TP.pages.get('codex').checkedAt -= 20000);
+    await refresh();
+    assert.equal(peerReads,baseline+5);
+    await page.evaluate(() => TP.readErrors.add('codex'));
+    await refresh();
+    assert.equal(peerReads,baseline+6);
+    await page.evaluate(() => { TP.pages.get('codex').total++; });
+    await refresh();
+    assert.equal(peerReads,baseline+7);
+    peer.state = peerPage.state = 'busy';
+    await refresh();
+    peer.state = peerPage.state = 'idle';
+    await refresh();
+    assert.equal(peerReads,baseline+9);
+    await page.evaluate(() => { tpTask().status = 'done'; });
+    await refresh();
+    assert.equal(peerReads,baseline+10);
+    await page.evaluate(() => { tpTask().status = 'in_progress'; });
+    delete peer.transcript_revision;
+    delete roster.discussion;
+    Object.assign(peerPage,{messages:[],total:0});
+    await refresh();
+    await refresh();
+    assert.equal(peerReads,baseline+12);
     live.messages = Array.from({length:36},(_,i)=>({role:'user',text:'hello '+i,ts:100+i}));
     live.draft = '第一句 <img src=x> '+ 'x'.repeat(1400);
     await assertText('#tp-chat .reply-draft',live.draft);
@@ -113,6 +177,40 @@ async function run(browser, phone) {
     await refresh();
     await clean('#tp-chat');
     assert.match(await page.innerText('#tp-chat'),/New result/);
+    // In-place edits with the same length, count, state and revision must repaint.
+    live.messages.at(-1).text = 'New answer';
+    await refresh();
+    assert.match(await page.innerText('#tp-chat'),/New answer/);
+    assert.doesNotMatch(await page.innerText('#tp-chat'),/New result/);
+    // A slow peer must not block the first answer, or let a burst of changes
+    // starve the next one. No manual poll after these notifications.
+    slowPeer = new Promise(resolve => { releasePeer = resolve; });
+    const before = rosterReads;
+    live.messages.at(-1).text = 'First visible answer';
+    await page.evaluate(() => { LIVE_PAGES.t(); });
+    await page.waitForFunction(() => TP.pages.get('agy').messages.at(-1).text === 'First visible answer');
+    live.messages.at(-1).text = 'Final visible answer';
+    await page.evaluate(() => { for (let i=0; i<6; i++) LIVE_PAGES.t(); });
+    await page.waitForFunction(() => document.querySelector('#tp-chat').textContent.includes('First visible answer'));
+    assert.equal(rosterReads,before+1);
+    assert.equal(await page.locator('#tp-chat').evaluate(chat => chat.scrollTop),80);
+    releasePeer();
+    await page.waitForFunction(() => document.querySelector('#tp-chat').textContent.includes('Final visible answer'));
+    assert.equal(rosterReads,before+2);
+    assert.doesNotMatch(await page.innerText('#tp-chat'),/First visible answer/);
+    // Two working Gemini members use the incremental reader between roster
+    // polls. A delayed tail must not swallow the other member's new message.
+    slowTail = new Promise(resolve => { releaseTail = resolve; });
+    setState('busy');
+    members[0].agent = sessions[0].agent = 'agy';
+    members[0].state = api[keyPeer].state = 'busy';
+    await refresh();
+    live.messages.push({role:'assistant',text:'Increment before slow tail',ts:205});
+    await page.waitForFunction(() => document.querySelector('#tp-chat').textContent.includes('Increment before slow tail'));
+    assert.equal(rosterReads,before+3);
+    releaseTail();
+    members[0].agent = sessions[0].agent = 'codex';
+    members[0].state = api[keyPeer].state = 'idle';
     setState('attention');
     await refresh();
     await clean('#tp-chat');
@@ -137,15 +235,15 @@ async function run(browser, phone) {
     fail = false;
     hold = true;
     await refresh();
-    const request = page.waitForRequest(r => r.url().includes('since=37'));
+    const request = page.waitForRequest(r => r.url().includes('since='+live.messages.length));
     await request;
     await page.evaluate(() => { location.hash = 't/T-0003'; });
     await page.waitForFunction(() => TP.id === 'T-0003');
     release();
     await clean('#tp-chat');
-    assert.doesNotMatch(await page.innerText('#tp-chat'),/Only final|New result/);
+    assert.doesNotMatch(await page.innerText('#tp-chat'),/Only final|Final visible answer/);
     hold = false;
-    await page.evaluate(id => { location.hash=sessHash('mac',id); },agy.session);
+    await page.evaluate(id => { location.hash = sessHash('mac',id) + '?tab=chat'; },agy.session);
     await assertText('#chat .live-activity',live.activity);
     await assertText('#chat .reply-draft',live.draft);
     await page.evaluate(() => { window.keep = document.querySelector('#chat .turn.user'); });
@@ -158,9 +256,13 @@ async function run(browser, phone) {
     setState('idle');
     await page.waitForSelector('#chat .live-turn',{state:'detached'});
     assert.equal((await page.innerText('#chat')).split(live.draft).length,2);
+    replaceSession = true;
+    live.messages.at(-1).text = 'Fixed text';
+    await page.waitForFunction(() => document.querySelector('#chat').textContent.includes('Fixed text'));
+    assert.doesNotMatch(await page.innerText('#chat'),/Next draft/);
     assert.deepEqual(errors,[]);
     console.log(phone?'390px dark':'1440px light','OK: scoped activity, text updates, preserved history, final, error, approval, switch, Agents');
-  } finally { release(); await context.close(); }
+  } finally { release(); releasePeer?.(); releaseTail?.(); await context.close(); }
 }
 
 (async () => {

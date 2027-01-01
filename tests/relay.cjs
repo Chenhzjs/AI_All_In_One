@@ -130,6 +130,9 @@ async function run(browser, phone) {
   try {
     await page.goto(origin+'/#t/T-0002',{waitUntil:'domcontentloaded'});
     await questionRow.waitFor();
+    assert(await panel.isVisible(), 'show delivery and reservation issues outside collapsed activity');
+    assert(await page.locator('#tp-brief').isHidden());
+    await page.locator('#tp-activity').click();
     assert.match(await page.locator('#tp-brief').innerText(),/Status saved .*14:54/);
     await page.locator('#tp-brief-toggle').click();
     assert.equal(await page.locator('.tp-summary p').textContent(), 'Saved progress <img src=x>');
@@ -209,6 +212,8 @@ async function run(browser, phone) {
     assert(await panel.isHidden());
     assert.equal(await page.locator('.tp-exchange').count(),0);
     await switchTo(0);
+    assert(await panel.isHidden(), 'closed history stays collapsed when reopening the task');
+    await page.locator('#tp-activity').click();
     await panel.waitFor();
     assert.equal(await panel.evaluate(el=>el.open),false);
     await summary.click();
@@ -293,7 +298,7 @@ async function run(browser, phone) {
     await show(gemini).click();
     await takeReply.waitFor();
     assert.equal(await retry.count(),0);
-    assert.match(await dialog.innerText(),/Gemini received the question\. Only the reply will go to @codex\. The question won't be sent again\./);
+    assert.match(await dialog.innerText(),/@gemini received the question\. Only the reply will go to @codex\. The question won't be sent again\./);
     assert(!(await dialog.innerHTML()).includes(recovery.token));
     assert(await dialog.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
     assert.equal(attempts.length,1);

@@ -32,14 +32,19 @@ async function run(browser, phone) {
     }
   }
   const [gemini,claude,codex,isolated] = roster[first];
+  codex.handle = '@writer-mac';
   const topic = '如何让用户在三分钟内读完今天的重点？';
+  const subject = '评估新版阅读体验';
+  const longTopic = subject+'（图：/test/inbox/'+'x'.repeat(120)+'-screenshot.png）。\n'+
+    '优先考虑手机阅读、信息层级和后续的验证安排。'.repeat(20)+'保留 <b>原文</b>。';
   const now = Math.floor(Date.now()/1000);
   const msg = (author,text,round=1) => ({author,text,round,ts:now});
-  const participant = ({id,handle,agent}) => ({id,handle,agent});
+  const participant = ({id,handle,agent,role}) => ({id,handle,agent,role});
   const other = roster[second];
   const rooms = {
     [first]:{enabled:true,current:null},
-    [second]:{enabled:true,current:{id:'d000000000002',topic:'下个版本优先上线哪些功能？',state:'finished',
+    [second]:{enabled:true,history:[{discussion:'d000000000003',topic:'Earlier topic',total:1}],
+      current:{id:'d000000000002',topic:longTopic,state:'finished',can_resume:true,
       members:other.map(participant),host:other[0].id,round:2,rounds:2,speaker:'',next_speaker:'',
       phase:'ended',submitted:false,detail:'',messages:[msg(other[0].id,'我们决定先发布阅读模式。',2)]}}
   };
@@ -66,6 +71,9 @@ async function run(browser, phone) {
     const json = body => route.fulfill({json:body});
     if (url.origin !== origin) { errors.push(url.origin); return route.abort(); }
     if (req.method()==='GET') {
+      if (key==='/api/tasks/'+second+'/discussion' && url.searchParams.has('archive'))
+        return json({archived:{id:'d000000000003',topic:'Earlier topic',state:'archived',
+          members:other.map(({id,agent})=>({id,agent,handle:'@original-'+id})),messages:[msg(other[1].id,'Archived evidence')]}});
       if (key==='/api/changes') return url.searchParams.get('since')==='1' ? undefined : json({rev:1});
       if (key==='/api/discussions') {
         return json({items:tasks.filter(t=>rooms[t.id].current).map(t=>{
@@ -83,7 +91,7 @@ async function run(browser, phone) {
       const b = req.postDataJSON(), room = rooms[first].current;
       actions.push(b);
       if (b.action==='start' && !room) {
-        rooms[first].current = {id:'d000000000001',topic:b.topic,host:b.host,rounds:b.rounds,round:1,
+        rooms[first].current = {id:'d000000000001',topic:b.topic,host:b.host,rounds:b.rounds,auto_end:b.auto_end,round:1,
           members:roster[first].filter(m=>b.members.includes(m.id)).map(participant),
           state:'active',speaker:codex.id,next_speaker:gemini.id,phase:'turn',submitted:true,finishing:false,detail:'',
           messages:[msg(claude.id,'建议先展示三条核心结论。每条用一句话概括，点开后再看完整背景和来源。')]};
@@ -91,6 +99,7 @@ async function run(browser, phone) {
         errors.push('Stale or missing discussion ID');
         return route.fulfill({status:409,json:{error:'Discussion changed.'}});
       } else if (b.action==='message') room.messages.push(msg('user',b.text,room.round));
+      else if (b.action==='auto_end') room.auto_end=b.enabled;
       else if (b.action==='pause') room.state='paused';
       else if (b.action==='resume') room.state='active';
       else if (b.action==='summarize') Object.assign(room,{finishing:true,phase:'summary',
@@ -104,11 +113,12 @@ async function run(browser, phone) {
   });
 
   const rt = page.locator('#roundtable'), select = rt.locator('#rt-task');
-  const table = rt.locator('.rt-table'), seats = table.locator('.rt-seat');
+  const table = rt.locator('#rt-seating'), seats = table.locator('.rt-seat');
   const seat = id => table.locator('.rt-seat[data-member="'+id+'"]');
   const setup = rt.locator('#rt-setup'), live = rt.locator('#rt-live');
   const log = live.locator('#tp-discuss-log'), input = live.locator('#tp-discuss-input');
   const control = action => live.locator('[data-discuss="'+action+'"]');
+  const autoEnd = live.getByRole('switch',{name:'Let host wrap up'});
   const shot = async name => {
     if (!process.env.ROUNDTABLE_SHOTS) return;
     await page.evaluate(()=>document.fonts.ready);
@@ -118,12 +128,17 @@ async function run(browser, phone) {
   const checkSeats = async n => {
     await seat('user').waitFor();
     assert.equal(await seats.count(),n);
-    const boxes = await table.locator('.rt-seat, .rt-person, .rt-core > *').evaluateAll(els =>
+    assert.equal(await rt.locator('.rt-surface, .rt-core, .rt-wave').count(),0);
+    const boxes = await seats.evaluateAll(els =>
       els.map(e=>({...e.getBoundingClientRect().toJSON(),label:e.textContent.trim()})));
     const stage = await rt.locator('.rt-stage').boundingBox();
+    assert(stage.height < 110, 'Participant bar should leave room for discussion');
+    assert(await table.evaluate(el=>el.scrollHeight<=el.clientHeight+1),'Unexpected extra row');
+    assert(await table.evaluate(el=>getComputedStyle(el).overflowX==='auto' || el.scrollWidth<=el.clientWidth+1),
+      'Participants must be reachable on narrow screens');
     for (const [i,a] of boxes.entries()) {
       if (!a.width && !a.height) continue;
-      assert(a.width && a.height && a.left>=stage.x-1 && a.right<=stage.x+stage.width+1 &&
+      assert(a.width && a.height && Math.abs(a.top-boxes[0].top)<1 &&
         a.top>=stage.y-1 && a.bottom<=stage.y+stage.height+1,'Seat clipped: '+a.label);
       for (const b of boxes.slice(i+1)) {
         const overlap = Math.min(a.right,b.right)-Math.max(a.left,b.left);
@@ -132,6 +147,39 @@ async function run(browser, phone) {
       }
     }
     assert(await rt.evaluate(el=>el.scrollWidth<=el.clientWidth+1),'Discussion overflows viewport');
+  };
+  const checkTopic = async () => {
+    const title = live.locator('.rt-topic-title'), toggle = live.locator('button.rt-topic-toggle');
+    const full = live.locator('#rt-topic-full'), header = live.locator('header').first();
+    const fits = el => el.scrollWidth<=el.clientWidth+1;
+    assert((await title.textContent()).startsWith(subject));
+    assert.doesNotMatch(await title.textContent(),/inbox|screenshot/);
+    assert(await title.evaluate(el=>{
+      const style = getComputedStyle(el);
+      return parseFloat(style.fontSize)<=15 && Number(style.fontWeight)<=600 && el.offsetHeight<=26;
+    }), 'The topic should fit on one compact line');
+    const bar = await header.boundingBox();
+    assert(bar.height<=112, 'Collapsed topic should leave room for messages');
+    const buttons = live.locator('.rt-actions');
+    const resume = await buttons.locator('[data-discuss="resume"]').boundingBox();
+    const start = await buttons.locator('#rt-new').boundingBox();
+    assert(resume && start && Math.abs(resume.y-start.y)<8 && start.x-resume.x-resume.width<32 &&
+      start.x+start.width>=bar.x+bar.width-40, 'Resume and New discussion should be grouped at the right');
+    assert.equal(await toggle.getAttribute('aria-expanded'),'false');
+    assert(!await full.isVisible());
+    assert(await header.evaluate(fits));
+    await shot('long-topic-'+page.viewportSize().width);
+    await toggle.click();
+    await full.waitFor();
+    assert.equal(await toggle.getAttribute('aria-expanded'),'true');
+    assert.equal(await full.textContent(),longTopic);
+    assert(await full.evaluate(fits) && await header.evaluate(fits) && await rt.evaluate(fits),
+      'Long topic paths should wrap without widening the discussion');
+    await shot('full-topic-'+page.viewportSize().width);
+    await toggle.click();
+    await full.waitFor({state:'hidden'});
+    assert.equal(await toggle.getAttribute('aria-expanded'),'false');
+    assert(await log.isVisible());
   };
   const act = async (button, action) => {
     const count = actions.length;
@@ -148,6 +196,9 @@ async function run(browser, phone) {
     await setup.waitFor();
     assert.equal(await select.inputValue(),first);
     await setup.locator('[name=host]').selectOption(gemini.id);
+    assert.equal(await seat('user').locator('.rt-person').textContent(),'You');
+    assert.equal(await seat(gemini.id).locator('.rt-person').textContent(),'@gemini · lead');
+    assert.match(await seat(gemini.id).getAttribute('aria-label'),/^@gemini · lead · Host/);
     const member = m => setup.locator('input[name=member][value="'+m.id+'"]');
     assert.equal(await member(isolated).count(),0);
     assert(await member(gemini).isChecked() && await member(gemini).isDisabled());
@@ -158,6 +209,10 @@ async function run(browser, phone) {
     await member(claude).check();
     await member(codex).check();
     assert.equal(await setup.locator('[name=rounds]').count(),0);
+    const defaultEnd = setup.getByRole('switch',{name:'Let host wrap up'});
+    assert(await defaultEnd.isChecked());
+    await defaultEnd.uncheck();
+    assert.match(await setup.locator('#td-mode').textContent(),/Only you can end/);
     await setup.locator('[name=topic]').fill(topic);
     await checkSeats(4);
     await shot('setup');
@@ -167,10 +222,19 @@ async function run(browser, phone) {
     assert.equal(start.topic,topic);
     assert.equal(start.host,gemini.id);
     assert.equal(start.rounds,0);
+    assert.equal(start.auto_end,false);
     assert.deepEqual([...start.members].sort(),[gemini.id,claude.id,codex.id].sort());
     const room = rooms[first].current;
     await log.getByText(/三条核心结论/).waitFor();
     await seat(codex.id).and(table.locator('.is-current')).waitFor();
+    assert.equal(await seat(codex.id).locator('.rt-person').textContent(),'@writer-mac · coder');
+    assert.match(await log.textContent(),/@claude · reviewer/);
+    assert(!await autoEnd.isChecked());
+    room.members.find(m=>m.id===claude.id).role = 'editor';
+    assert.deepEqual(await act(autoEnd,'auto_end'),{action:'auto_end',id:room.id,enabled:true});
+    await live.locator('[name=auto_end]:enabled:checked').waitFor();
+    assert.equal(await seat(claude.id).locator('.rt-person').textContent(),'@claude · editor');
+    assert.match(await log.textContent(),/@claude · editor/);
     await checkSeats(4);
     await seat('user').click();
     assert(await input.evaluate(el=>el === document.activeElement));
@@ -185,6 +249,8 @@ async function run(browser, phone) {
     await seat(gemini.id).and(table.locator('.is-current')).waitFor();
     await log.getByText(/按需展开/).waitFor();
     await shot('active');
+    if (!phone) assert(await live.locator('.rt-topic-toggle').isDisabled(), 'No disclosure for a title that already fits');
+    assert.match(await rt.locator('.rt-progress').textContent(),/Speaking @gemini.*Next @claude/);
     if (phone) {
       const previous = page.viewportSize();
       await input.blur();
@@ -192,6 +258,16 @@ async function run(browser, phone) {
       await page.evaluate(()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done))));
       await shot('narrow');
       await checkSeats(4);
+      const toggleTopic = live.locator('.rt-topic-toggle');
+      await toggleTopic.press('Enter');
+      await live.locator('#rt-topic-full').waitFor();
+      assert.equal(await live.locator('#rt-topic-full').textContent(), topic);
+      await toggleTopic.press('Enter');
+      await live.locator('#rt-topic-full').waitFor({state:'hidden'});
+      assert(await autoEnd.evaluate(e=>{
+        const rect = e.closest('label').getBoundingClientRect();
+        return rect.left>=0 && rect.right<=innerWidth+1 && rect.height>0;
+      }), 'Host switch overflows narrow screen');
       assert(await input.evaluate(e=>{
         const rect = e.getBoundingClientRect();
         return rect.height>0 && rect.bottom<=innerHeight+1 &&
@@ -213,6 +289,7 @@ async function run(browser, phone) {
     }
     await act(control('pause'),'pause');
     await control('resume').waitFor();
+    assert.deepEqual(await act(autoEnd,'auto_end'),{action:'auto_end',id:room.id,enabled:false});
     assert.match(await select.locator('option:checked').textContent(),/Paused/);
     await act(control('resume'),'resume');
     await control('pause').waitFor();
@@ -220,18 +297,31 @@ async function run(browser, phone) {
     await input.fill('仅在当前讨论保留的草稿');
     await select.selectOption(second);
     await log.getByText(/先发布阅读模式/).waitFor();
-    assert.match(await table.textContent(),/Round 2/);
+    assert.match(await rt.locator(".rt-round").textContent(),/Round 2/);
     assert(!await input.isVisible() || await input.isDisabled());
     await checkSeats(7);
+    await checkTopic();
     await shot('six-agents');
+    const topics = rt.locator('#rt-topics');
+    await topics.selectOption('d000000000003');
+    await log.getByText('Archived evidence').waitFor();
+    assert.equal(await seat(other[1].id).locator('.rt-person').textContent(),'@original-'+other[1].id);
+    assert(!(await log.textContent()).includes('reviewer'));
+    assert.equal(await live.locator('form:visible, #rt-new:visible, [data-discuss]:visible').count(),0);
+    await topics.selectOption('');
+    await log.getByText(/先发布阅读模式/).waitFor();
+    assert(await control('resume').isVisible());
     const size = page.viewportSize();
     await page.setViewportSize(phone ? {width:320,height:640} : {width:1120,height:720});
     await checkSeats(7);
+    await checkTopic();
     await page.setViewportSize(size);
     await select.selectOption(first);
     await log.getByText(comment).waitFor();
     assert.equal(await input.inputValue(),'仅在当前讨论保留的草稿');
+    assert(!await autoEnd.isChecked());
     await input.fill('');
+    if (!phone) room.messages.push(msg(claude.id,'Long introduction. '.repeat(100)));
     room.messages.push(msg(gemini.id,[
       '先验证可读性和操作成本。首屏要说明发生了什么、为什么重要，以及接下来值得关注什么。',
       '**手机端优先**',
@@ -243,24 +333,52 @@ async function run(browser, phone) {
       '只有一条重要更新时直接展示这一条。来源失效时仍可阅读本地摘要，并标注最近一次成功获取内容的时间。',
       '还有一个取舍需要确认。来源入口应该一直显示，还是放到展开后的正文中？'
     ].join('\n\n')));
+    if (!phone) room.messages.push(msg(claude.id,'Follow-up material. '.repeat(100)));
     Object.assign(room,{round:2,speaker:claude.id,next_speaker:codex.id});
     await log.getByText(/验证可读性/).waitFor();
     assert(await log.evaluate(el=>el.scrollHeight>el.clientHeight+80));
+    const resize = async size => {
+      await page.setViewportSize(size);
+      await page.evaluate(()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done))));
+    };
+    const widths = [{width:390,height:844},size];
+    if (!phone) for (const box of widths) {
+      await resize(box);
+      assert(await log.evaluate(el=>el.scrollHeight-el.clientHeight-el.scrollTop<=2),
+        'Discuss should keep following the last message');
+    }
     await log.evaluate(el=>{el.scrollTop=0;});
     room.messages.push(msg(claude.id,'第二轮建议保留来源入口，和发布时间放在同一行。读者可以跳过展开这一步。',2));
     Object.assign(room,{speaker:codex.id,next_speaker:gemini.id});
     await log.getByText(/第二轮建议/).waitFor();
     assert.equal(await log.evaluate(el=>el.scrollTop),0);
+    if (!phone) {
+      const article = log.locator('article').filter({hasText:'验证可读性'});
+      await article.evaluate(el => {
+        const parent = el.parentElement;
+        parent.scrollTop += el.getBoundingClientRect().top - parent.getBoundingClientRect().top + 11;
+      });
+      const offset = () => article.evaluate(el=>el.getBoundingClientRect().top-el.parentElement.getBoundingClientRect().top);
+      await page.evaluate(()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done))));
+      const prior = await offset();
+      assert(Math.abs(prior+11)<1);
+      for (const box of widths) {
+        await resize(box);
+        assert(Math.abs((await offset())-prior)<=1,'Discuss should retain the current reading position');
+        assert(await live.locator('#td-new').isVisible());
+      }
+    }
     await live.locator('#td-new').click();
     assert(await log.evaluate(el=>el.scrollHeight-el.clientHeight-el.scrollTop<2));
     // A continuous discussion must remain open beyond the old three-round limit.
     room.messages.push(msg(codex.id,'链接复用现有组件即可，保留返回时的阅读位置。',2));
     Object.assign(room,{round:4,speaker:gemini.id,next_speaker:claude.id});
     await log.getByText(/链接复用/).waitFor();
-    assert.match(await table.textContent(),/Round 4(?!\s*(\/|of)\s*0)/);
+    assert.match(await rt.locator(".rt-round").textContent(),/Round 4(?!\s*(\/|of)\s*0)/);
     assert(await input.isEnabled());
     await act(control('summarize'),'summarize');
     await control('summarize').waitFor({state:'hidden'});
+    assert(!await autoEnd.isVisible());
     assert.match(await select.locator('option:checked').textContent(),/Wrapping up/);
     assert(await control('stop').isEnabled());
     assert(!await input.isVisible() || await input.isDisabled());
@@ -282,7 +400,8 @@ async function run(browser, phone) {
     await rt.locator('#rt-new').click();
     await setup.waitFor();
     assert.equal(await setup.locator('[name=topic]').inputValue(),'');
-    assert.deepEqual(actions.map(a=>a.action),['start','message','pause','resume','summarize']);
+    assert(await defaultEnd.isChecked());
+    assert.deepEqual(actions.map(a=>a.action),['start','auto_end','message','pause','auto_end','resume','summarize']);
     assert.deepEqual(errors,[]);
     console.log(phone?'Mobile':'Desktop','OK: setup, speaking order, pause, interjection, unread, tasks and recap');
   } catch (error) {

@@ -95,6 +95,40 @@ async function run(browser, phone) {
   };
   try {
     await page.goto(origin+'/#tasks',{waitUntil:'domcontentloaded'});
+    await page.locator(phone ? '.compact-tasks' : '.board').first().waitFor();
+    const snapshot = async name => {
+      if (process.env.LIBRARY_SHOTS) await page.screenshot({path:path.join(process.env.LIBRARY_SHOTS,
+        name+(phone?'-phone':'-desktop')+'.png'),animations:'disabled'});
+    };
+    await snapshot('task-list');
+    if (phone) {
+      await page.locator('[data-m="board"]').click();
+      await page.locator('.board').first().waitFor();
+      await page.locator('[data-m="list"]').click();
+      await page.locator('.compact-tasks').waitFor();
+    }
+    // Picking a project on #tasks must repaint even though the hash stays the same.
+    for (const i of [0,1]) {
+      if (phone) await page.click('#menu');
+      await page.click('#nav-projects [data-setproj="demo-'+i+'"]');
+      assert.equal(await page.textContent('#proj-name'),api['/api/projects'][i].title);
+      assert(await page.evaluate(()=>document.querySelector('#view').scrollWidth <= document.querySelector('#view').clientWidth + 1));
+      assert.deepEqual(await page.locator('#view [data-task]').evaluateAll(items=>items.map(x=>x.dataset.task)),[tasks[i].id]);
+      await page.click('.page-tasks [data-act=newtask]');
+      assert.equal(await page.inputValue('#nt-project'),tasks[i].project);
+      await page.click('#dlg-task button[value=cancel]');
+    }
+    tasks[1].phase='waiting_user';
+    await page.goto(origin+'/?dashboard',{waitUntil:'domcontentloaded'});
+    await page.locator('.dashboard-focus').waitFor();
+    await snapshot('dashboard-focus');
+    assert.equal(await page.locator('.dashboard-focus .wi').getAttribute('href'),'#t/'+tasks[1].id);
+    assert.equal(await page.locator('.dash-lists a.wi').count(),1);
+    assert.equal(decodeURIComponent(await page.locator('.dash-lists a.wi').getAttribute('href')),'#s/mac/'+sessions[1].id);
+    assert(await page.evaluate(()=>document.querySelector('#view').scrollWidth <= document.querySelector('#view').clientWidth + 1));
+    delete tasks[1].phase;
+    await page.goto(origin+'/#tasks',{waitUntil:'domcontentloaded'});
+    await page.locator('.page-tasks [data-setp=""]').click();
     const card = page.locator('.tcard[data-task="T-0001"]');
     await card.getByText(tasks[0].title,{exact:true}).click();
     await page.locator('#panel .ov-title').waitFor();
@@ -159,7 +193,7 @@ async function run(browser, phone) {
     await checkTask(0);
     await page.click('#tp-back');
     await page.locator('.page-tasks [data-m="list"]').first().click();
-    await page.click('.tlist [data-task="T-0002"] .task-open-chat');
+    await page.click((phone ? '.compact-tasks' : '.tlist')+' [data-task="T-0002"] .task-open-chat');
     await checkTask(1);
     assert.equal(await input.inputValue(),'New text in the second task');
 

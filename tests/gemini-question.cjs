@@ -68,6 +68,45 @@ async function run(browser, phone) {
   try {
     await page.goto(origin + '/#t/T-0001', {waitUntil:'domcontentloaded'});
     await card.waitFor();
+    const initial = {...snapshot};
+    delete snapshot.question;
+    snapshot.file_picker = true;
+    snapshot.screen_hash = 'cc1234abcdef';
+    snapshot.screen = '[AIHub relay] Return address task:T-0001:demo:' + 'a'.repeat(28) + '.\n' +
+      '─────\n> Type to search workspace files...  File    Keep typing to filter files or directories\n↑/↓ Navigate · enter Select';
+    await redraw();
+    const picker = page.locator('#tp-chat .tp-file-picker');
+    await picker.waitFor();
+    assert.match(await picker.innerText(), /File search is open/);
+    assert.equal(await page.locator('#tp-chat .tp-approval, #tp-chat [data-tp-key]').count(), 0);
+    assert(!(await page.locator('#tp-chat').innerText()).includes('Return address'));
+    assert.equal(await picker.locator('a[href*="tab=screen"]').count(), 1);
+    assert.equal(sent.length, 0);
+    for (const prefix of ['', '@']) {
+      const result = await page.evaluate(p => {
+        const reply = `[AIHub reply q0123456789ab · T-0001 · ${p}review → ${p}demo]\nSee @example\n\n[AIHub relay] hidden`;
+        const talk = `[AIHub discussion d0123456789ab-1 · T-0001 · ${p}demo]\nTopic\nMore context`;
+        return [tpRelayLabel(reply), tpUserText(reply), tpRelayLabel(talk), tpUserText(talk)];
+      }, prefix);
+      assert.deepEqual(result, ['Reply · @review → @demo', 'See @example', 'Discussion · Turn 1 · @demo', 'Topic']);
+    }
+    const merged = await page.evaluate(member => {
+      const guidance = '请继续核对第二项。';
+      const text = '[AIHub reply q0123456789ab · T-0001 · review → demo]\n原始回复\n\n[AIHub relay] hidden\n' + guidance;
+      const msg = {text, role:'user', relay_guidance:guidance};
+      const area = document.createElement('div');
+      area.innerHTML = renderMessages([{...msg, text:tpMessageBody(msg), taskParticipant:member,
+        taskKey:member.id + ':0', taskIndex:0, relayLabel:tpRelayLabel(text)}], 'idle', member, false, null, 0, false);
+      const {rows} = conversationFlow({id:'T-0001'}, [member], new Map([[member.id,{messages:[msg]}]]), [], null, []);
+      return [area.querySelector('.tp-exchange .md').textContent.trim(), area.querySelector('.turn.user .md').textContent.trim(),
+        area.querySelectorAll('[data-work-at]').length, rows.map(x => [x.kind,x.text])];
+    }, member);
+    assert.deepEqual(merged, ['原始回复', '请继续核对第二项。', 1, [['reply','原始回复'], ['direct','请继续核对第二项。']]]);
+    delete snapshot.file_picker;
+    Object.assign(snapshot, initial);
+    await redraw();
+    await card.waitFor();
+    assert.equal(await picker.count(), 0);
     assert.deepEqual(await checked(), [false,false,false]);
     await boxes.nth(1).check();
     await redraw();
@@ -95,7 +134,7 @@ async function run(browser, phone) {
     assert.deepEqual(sent, [{task:task.id, member:member.id, body:{screen_hash:snapshot.screen_hash, selection:[1,3]}}]);
     Object.assign(snapshot, question('选择要预览的文档', 'a0b1c2d3e4f6'));
     const agentCard = page.locator('#chat .tp-question');
-    await page.evaluate(id => { location.hash = sessHash('mac',id); },session.id);
+    await page.evaluate(id => { location.hash = sessHash('mac',id) + '?tab=chat'; },session.id);
     await agentCard.waitFor();
     assert((await agentCard.innerText()).includes(snapshot.question.prompt));
     if (!phone) {
@@ -105,7 +144,11 @@ async function run(browser, phone) {
       Object.assign(snapshot, question('选择要分享的示例', 'a0b1c2d3e4f7'));
       await page.evaluate(() => activeTaskTimeline().history.poll());
       await agentCard.getByText(snapshot.question.prompt).waitFor();
-      await agentCard.locator('[data-review-terminal]').click();
+      delete snapshot.question;
+      snapshot.file_picker = true;
+      snapshot.screen_hash = 'ff1234abcdef';
+      await page.evaluate(() => activeTaskTimeline().history.poll());
+      await page.locator('#chat .tp-file-picker [data-review-terminal]').click();
       await page.waitForFunction(() => state.tab === 'screen');
     }
     assert.equal(sent.length, 1);

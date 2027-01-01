@@ -66,20 +66,26 @@ class WorkspaceStats(unittest.IsolatedAsyncioTestCase):
         self.hub.tasks.update(self.task["id"], {"context_sharing": "off"})
         self.assertEqual((await self.counts())["handoffs"], (1, 0))
 
-    async def test_artifact_count_uses_only_valid_cached_selections(self):
+    async def test_user_tracking_is_independent_of_optional_reviews(self):
         (self.root / "artifacts" / "shared.zip").touch()
         report = self.project / "report.pdf"
         report.write_bytes(b"test")
         review = self.hub.artifact_review
         with patch("aihub.artifact_review._classify", return_value=[1]) as classify:
-            self.assertEqual((await self.counts())["artifacts"], (1, None))
+            self.assertEqual((await self.counts())["artifacts"], (1, 0))
             self.assertIsNone(review._worker)
-            await self.hub.r_project_artifacts(SimpleNamespace(method="GET"))
+            page = await self.hub.r_project_artifacts(SimpleNamespace(method="GET"))
+            self.assertEqual(json.loads(page.body)["status"], "unreviewed")
+            self.assertIsNone(review._worker)
+            await self.hub.r_project_artifacts(SimpleNamespace(method="POST"))
             await review._worker
+            self.assertEqual((await self.counts())["artifacts"], (1, 0))
+            self.hub.tracked_artifacts.track("projects/demo/report.pdf")
+            self.hub.tracked_artifacts.track("artifacts/shared.zip")
             self.assertEqual((await self.counts())["artifacts"], (2, 1))
             report.write_bytes(b"changed")
-            self.assertEqual((await self.counts())["artifacts"], (1, None))
+            self.assertEqual((await self.counts())["artifacts"], (2, 1))
             self.hub.tasks.update(self.task["id"], {"context_sharing": "off"})
-            self.assertEqual((await self.counts())["artifacts"], (1, 0))
+            self.assertEqual((await self.counts())["artifacts"], (2, 1))
             classify.assert_awaited_once()
             self.assertFalse(review._pending)

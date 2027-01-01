@@ -19,26 +19,66 @@ class UploadRoute(unittest.IsolatedAsyncioTestCase):
         self.hub.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.hub.changed = Mock()
 
-    async def upload(self, files, path="artifacts/sample", target=None):
+    async def upload(self, files, path="artifacts/sample", target=None, confirm=None):
         async def parts():
             for name, payload in files:
                 yield SimpleNamespace(filename=name, read=AsyncMock(return_value=payload))
         query = {"path": path}
         if target is not None:
             query["replace"] = target
+        if confirm is not None:
+            query["confirm"] = confirm
         req = SimpleNamespace(query=query, multipart=AsyncMock(return_value=parts()))
-        return json.loads((await self.hub.r_fs_upload(req)).body)
+        response = await self.hub.r_fs_upload(req)
+        self.status = response.status
+        return json.loads(response.body)
 
     async def test_replace_retains_original_name_and_link(self):
         file = self.hub.root / "artifacts/sample/报告.pdf"
         self.assertEqual((await self.upload([(file.name, b"old")]))["replaced"], [])
-        self.assertEqual((await self.upload([(file.name, b"new")]))["replaced"], [file.name])
+        conflict = await self.upload([(file.name, b"new")])
+        self.assertEqual(self.status, 409)
+        self.assertEqual(conflict["upload"]["conflicts"], [file.name])
+        self.assertEqual(file.read_bytes(), b"old")
+        self.assertEqual((await self.upload([(file.name, b"new")], confirm=conflict["upload"]["stamp"]))["replaced"], [file.name])
         self.assertEqual(file.read_bytes(), b"new")
         reply = await self.upload([("draft-v3.PDF", b"latest")], target=file.name)
         self.assertEqual(reply, dict(saved=[file.name], replaced=[file.name]))
         self.assertEqual(file.read_bytes(), b"latest")
         self.assertEqual(list(file.parent.iterdir()), [file])
         self.assertEqual(self.hub.changed.call_count, 3)
+
+    async def test_invalid_batch_never_writes_or_overwrites(self):
+        file = self.hub.root / "artifacts/sample/demo.txt"
+        await self.upload([(file.name, b"before")])
+        for bad in (".hidden", "nested/file", "demo.txt", "DEMO.txt"):
+            with self.assertRaises(ValueError):
+                await self.upload([(file.name, b"after"), ("another", b"new"), (bad, b"bad")])
+            self.assertEqual(list(file.parent.iterdir()), [file])
+            self.assertEqual(file.read_bytes(), b"before")
+        self.hub.changed.assert_called_once()
+
+    async def test_confirmation_expires_if_source_changes(self):
+        file = self.hub.root / "artifacts/sample/demo.txt"
+        await self.upload([(file.name, b"before")])
+        batch = [("new", b"new"), (file.name, b"after")]
+        conflict = await self.upload(batch)
+        file.write_bytes(b"concurrent")
+        await self.upload(batch, confirm=conflict["upload"]["stamp"])
+        self.assertEqual(self.status, 409)
+        self.assertEqual(file.read_bytes(), b"concurrent")
+        self.assertFalse((file.parent / "new").exists())
+
+    async def test_partial_failure_reports_and_refreshes_successes(self):
+        def publish(root, rel, content, **kwargs):
+            if rel.endswith("second"):
+                raise OSError()
+            return replace_artifact(root, rel, content, **kwargs)
+        with patch("aihub.hub.replace_artifact", publish):
+            result = await self.upload([("first", b"1"), ("second", b"2"), ("third", b"3")])
+        self.assertEqual(self.status, 207)
+        self.assertEqual(result, {"saved": ["first", "third"], "replaced": [], "failed": ["second"]})
+        self.hub.changed.assert_called_once()
 
     async def test_invalid_replacement_does_not_write(self):
         file = self.hub.root / "artifacts/sample/file.zip"

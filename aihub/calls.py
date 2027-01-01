@@ -41,9 +41,12 @@ from . import task_rules
 
 PERMS = {"read", "send", "start", "tasks", "handoff"}
 TOOL_PERMS = {
+    "wake_agent": {"read", "tasks", "send", "start"},
     "start_discussion": {"read", "tasks", "send"},
+    "read_discussion": {"read", "tasks"},
     "search_memory": {"read", "tasks"}, "get_memory": {"read", "tasks"}, "propose_memory": {"read", "tasks"},
     "write_memory": {"read", "tasks"},
+    "track_artifact": {"read", "tasks"}, "list_tracked_artifacts": {"read", "tasks"},
     "list_nodes": {"read"}, "list_sessions": {"read"}, "read_session": {"read"},
     "search_task_replies": {"read"}, "task_brief": {"read"}, "read_member": {"read"},
     "list_linked_chats": {"read"}, "read_linked_chat": {"read"}, "search_codex_history": {"read"},
@@ -194,6 +197,16 @@ class Calls:
                 f"following. Answer in your final message; it is returned to the caller. If you use ask_agent "
                 f"yourself, pass call_id=\"{cid}\".\n\n")
 
+    def check_capacity(self, *, extra: int = 0) -> None:
+        """Direct calls and tracked task questions share the same Hub limit."""
+        used = extra + sum(not call.internal for call in self.active.values())
+        relay = getattr(self.hub, "collaboration", None)
+        if relay is not None:
+            used += relay.active_count()
+        if used >= self.max_concurrent:
+            raise Refused(f"AIHub concurrency limit reached ({used} in flight, max_concurrent {self.max_concurrent}). "
+                          "Request not sent and not queued. Retry after an outstanding call finishes.")
+
     def _check_fresh_target(self, node: str, session: str) -> None:
         if any(c.target == (node, session) for c in self.active.values()):
             raise Refused("that agent is already handling another call")
@@ -290,8 +303,8 @@ class Calls:
         chain = list(parent.chain) if parent else ([caller] if caller else [])
         if depth > self.max_depth:
             raise Refused(f"call depth {depth} exceeds max_depth {self.max_depth}; do the work yourself or answer your caller")
-        if not max_timeout and sum(not c.internal for c in self.active.values()) >= self.max_concurrent:
-            raise Refused(f"{len(self.active)} agent calls are already running (max_concurrent {self.max_concurrent})")
+        if not max_timeout:
+            self.check_capacity()
         if session:
             target = (node, session)
             if target in chain or target == caller:
@@ -305,6 +318,8 @@ class Calls:
                     raise Refused(f"that agent is {'working' if st == 'busy' else 'waiting for user input'}; "
                                   "try another agent, start a new one with preset, or retry later")
             self._check_fresh_target(node, session)  # the awaits above may have let another call in
+            if not max_timeout:
+                self.check_capacity()
         cid = self._new_id()
         who = "/".join(caller) if caller else (f"a call chain ({parent.id})" if parent else "an agent")
         call = Call(cid, depth, caller, (node, session or "?"), chain + [(node, session or "?")], a["text"],
@@ -339,7 +354,10 @@ class Calls:
                     call.status = receipt["status"]
                     return {"call_id": cid, "node": node, "session": session, **receipt}
             else:
-                session = (await self.hub.launch(node, preset, a.get("cwd", ""), text))["id"]
+                launched = await self.hub.launch(node, preset, a.get("cwd", ""), text)
+                session = launched["id"]
+                if "launch_permissions" in launched:
+                    receipt["launch_permissions"] = launched["launch_permissions"]
                 call.target = call.chain[-1] = (node, session)
             if on_start:
                 await on_start(session)
@@ -402,6 +420,9 @@ class Calls:
             return {"status": "missing", "reply": ""}
         after = msgs[idx + 1:]
         replies = [m for m in after if m["role"] == "assistant"]
+        session = snapshot.get("session")
+        if isinstance(session, dict) and session.get("agent") == "agy":
+            replies = [m for m in replies if m.get("phase") != "commentary"]
         result = {"reply": "\n\n".join(m["text"] for m in replies),
                   "tool_calls": sum(m["role"] == "tool" for m in after)}
         final = any(m.get("phase") == "final_answer" for m in replies)

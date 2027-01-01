@@ -25,13 +25,23 @@ function bindLibrary(page) {
     for (const group of $$(".library-section", page)) {
       let count = 0;
       for (const card of $$(".gc", group)) {
-        const match = !query || card.textContent.toLowerCase().includes(query);
+        const match = !query || (card.dataset.search || card.textContent).toLowerCase().includes(query);
         card.classList.toggle("hidden", !match);
         if (match) count++;
       }
       group.classList.toggle("hidden", !!query && !count);
       $("h2 span", group).textContent = count;
       found += count;
+    }
+    const suggestions = $("#artifact-suggestions", page);
+    if (suggestions) {
+      if (query && suggestions.querySelector(".gc:not(.hidden)")) {
+        if (!suggestions.open) suggestions.dataset.openedBySearch = "1";
+        suggestions.open = true;
+      } else if (suggestions.dataset.openedBySearch) {
+        suggestions.open = false;
+        delete suggestions.dataset.openedBySearch;
+      }
     }
     $(".library-empty", page).classList.toggle("hidden", !query || !!found);
   };
@@ -254,10 +264,10 @@ function memoryDialog(page, item, action, scope, records = []) {
   dialog.showModal();
 }
 
-function artifactCard(file, shared = false) {
+function artifactCard(file, shared = false, tracked = false) {
   const {name,rel,project,task,mtime,size} = file;
   const path = fileParent(rel);
-  const type = name.includes(".") ? name.split(".").pop().toUpperCase().slice(0,8) : "File";
+  const type = name.includes(".") ? name.split(".").pop().toUpperCase().slice(0,12) : "File";
   const title = state.tasks.find(t => t.id === task)?.title || "";
   return `<article class="card gc">
     <button class="library-file" type="button" data-preview="${esc(rel)}" title="${esc(rel)}">
@@ -267,6 +277,8 @@ function artifactCard(file, shared = false) {
     </button><div class="acts${shared ? " shared-actions" : ""}">
       <button class="btn soft sm" data-preview="${esc(rel)}">Preview</button>
       <a class="btn ghost sm" href="${esc(fsUrl(rel))}" download>${ic("download")}Download</a>
+      ${state.tracking === false ? "" : tracked ? '<span class="small muted">Tracked</span>' :
+        `<button type="button" class="btn ghost sm" data-track-file="${esc(rel)}">${ic("plus")}Track</button>`}
       ${shared ? `<button class="btn ghost sm" type="button" data-replace="${esc(name)}">Replace</button>` : ""}
       ${task ? `<a href="${taskPageHash(task)}" title="${esc(title)}" class="library-task">${esc(task)}</a>` : ""}
     </div></article>`;
@@ -280,16 +292,22 @@ function pageArtifacts() {
     page.reloadArtifacts();
     return;
   }
-  const back = sub ? `<a class="btn ghost sm" href="#artifacts${sub.includes("/") ? "/" + esc(sub.slice(0,sub.lastIndexOf("/"))) : ""}">${ic("back")}Back</a>` : "";
+  const back = sub ? `<a class="btn ghost sm" href="#${esc(folderRoute(dir.slice(0, dir.lastIndexOf("/"))))}">${ic("back")}Back</a>` :
+    `<a class="btn ghost sm" href="#files">${ic("folder")}Browse files</a>`;
   return `<div class="page library" id="artifacts-page" data-folder="${esc(dir)}" data-project="${esc(project)}">
-    ${libraryHeading("Artifacts", sub ? esc(dir) : "Open finished work or upload a file to the shared folder.",
-      back + `<button class="btn primary sm" data-act="upload" data-dir="${esc(dir)}">${ic("upload")}Upload</button>`)}
-    ${sub ? "" : `<div class="card">
-      <div class="card-h"><span role="status" id="artifact-status">Checking deliverables…</span>
-        <button class="btn ghost sm go" type="button" id="artifact-review" disabled>Review again</button></div>
-      <div class="card-b muted small">Codex checks filenames and task goals across projects using the Codex quota on this Mac. It doesn’t read file contents or delete files.</div>
-    </div>`}
-    <div id="artifact-items"></div><p class="library-empty blank hidden">No matching files.</p></div>`;
+    ${libraryHeading("Artifacts", sub ? esc(dir) : state.tracking === false ? "Open or upload shared files." : "Choose the files to follow as they change.",
+      back + `<button class="btn ghost sm" data-act="upload" data-dir="${esc(dir)}">${ic("upload")}Upload</button>`
+      + (state.tracking === false ? "" : `<button type="button" class="btn primary sm" id="artifact-add">${ic("plus")}Track file</button>`))}
+    <div id="artifact-items">
+      ${sub || state.tracking === false ? "" : '<div id="tracked-items"><div class="blank">Loading tracked files…</div></div>'}
+      <div id="shared-items"></div>
+      ${sub ? "" : `<details class="card" id="artifact-suggestions">
+        <summary>${ic("sparkle")}Suggestions <span role="status" class="muted small" id="artifact-status">Checking…</span>${ic("down")}</summary>
+        <div class="suggestion-info"><p class="muted">Review filenames and task goals across projects using the Codex quota on this Mac. File contents stay private. Only you choose what to track.</p>
+          <button class="btn ghost sm" type="button" id="artifact-review" disabled>Review files</button></div>
+        <div id="suggested-items"></div>
+      </details>`}
+    </div><p class="library-empty blank hidden">No matching files.</p></div>`;
 }
 
 const artifactExtension = filename => filename.match(/\.[^.]+$/)?.[0].toLowerCase() || "";
@@ -303,14 +321,16 @@ function chooseArtifactReplacement(name, onFile) {
   input.click();
 }
 
-async function replaceSharedArtifact(dir, name, file) {
+async function replaceSharedArtifact(dir, name, file, tracked = false) {
   if (!file) return false;
   const ext = artifactExtension(name);
   if (artifactExtension(file.name) !== ext) {
     toast(ext ? `Choose a ${ext} file.` : "Choose a file without an extension.", true);
     return false;
   }
-  if (!confirm(`Replace “${name}” with “${file.name}”?\n\nThe link stays the same. The old version won’t be saved.`)) return false;
+  const retention = tracked === null ? "Only tracked files with version history may retain earlier copies."
+    : tracked ? "Your version policy applies." : "The old version won’t be saved.";
+  if (!confirm(`Replace “${name}” with “${file.name}”?\n\nThe link stays the same. ${retention}`)) return false;
   const body = new FormData();
   body.append("file", file, file.name);
   await api("/api/fs/upload?" + new URLSearchParams({path:dir, replace:name}), {method:"POST", body});
@@ -318,18 +338,128 @@ async function replaceSharedArtifact(dir, name, file) {
   return true;
 }
 
+const trackedEndpoint = "/api/tracked-artifacts";
+const artifactPolicies = {
+  auto: ["Automatic", "Keep up to 3 versions for files up to 5 MiB. Larger files use the original only."],
+  history: ["Keep history", "Keep up to 5 versions for files up to 50 MiB. Larger files use the original only."],
+  latest: ["Latest only", "Link to the original file. No copies are saved."]
+};
+
+function artifactThumbnail(product) {
+  if (product.missing || product.size > 1024 * 1024 ||
+      !/\.(?:excalidraw|png|jpe?g|webp|avif)$/i.test(product.rel)) return "";
+  return `<button type="button" class="tracked-thumb" data-preview="${esc(product.rel)}"
+    aria-label="Preview ${esc(product.title)}">${ic("image")}</button>`;
+}
+
+async function loadThumbnail(button) {
+  const rel = button.dataset.preview;
+  try {
+    if (/\.excalidraw$/i.test(rel)) {
+      const res = await fetch(freshFileUrl(rel), {cache:"no-store",redirect:"error"});
+      if (!res.ok || Number(res.headers.get("content-length")) > 1024 * 1024) {
+        res.body?.cancel();
+        return;
+      }
+      const doc = await res.json();
+      if (!button.isConnected || !Array.isArray(doc?.elements) || doc.elements.length > 1000) return;
+      // The preview renderer creates local vector nodes and ignores embedded URLs.
+      const {canvas} = drawingSvg(doc);
+      canvas.setAttribute("aria-hidden","true");
+      button.replaceChildren(canvas);
+    } else {
+      const img = new Image();
+      img.alt = "";
+      img.src = freshFileUrl(rel);
+      await img.decode();
+      if (button.isConnected) button.replaceChildren(img);
+    }
+  } catch { /* Keep the icon and the full preview action. */ }
+}
+
+function trackedArtifactRow(product, expanded) {
+  const {id,title,rel,project,task,revision,size,mtime,missing,policy,versions,stored_bytes} = product;
+  const path = esc(rel), search = [title, rel, task, project && projTitle(project)].join(" ");
+  const snapshots = versions.map(v => `<a href="${trackedEndpoint}/${encodeURIComponent(id)}/versions/${Number(v.revision)}" download>
+    <b>Snapshot ${Number(v.revision)}</b>
+    <span>${esc(v.name)}<small>${esc(new Date(v.mtime * 1000).toLocaleString())} · ${esc(fmtSize(v.size))}</small></span>
+    ${ic("download")}</a>`).join("");
+  const source = `<span class="tracked-info"><b dir="auto">${esc(title)}</b><small title="${path}">${path}</small></span>`;
+  const version = versions.some(v=>v.revision === revision) ? "Snapshot" : "Revision";
+  return `<article class="gc tracked-row" data-product="${esc(id)}" data-search="${esc(search)}">
+    ${artifactThumbnail(product)}
+    <div class="tracked-head">
+      ${missing ? source : `<button class="tracked-open" type="button" data-preview="${path}" title="Preview ${path}">${source}</button>`}
+      <span class="tracked-version">${version} ${Number(revision)}</span>
+    </div>
+    <div class="tracked-meta">
+      ${project ? pchip(project) : ""}${task ? `<a href="${taskPageHash(task)}">${esc(task)}</a>` : ""}
+      <span>${esc(fmtSize(size))} · ${esc(ago(mtime, " ago"))}</span>
+      <span>${artifactPolicies[policy][0]} · ${esc(fmtSize(stored_bytes))} stored</span>
+    </div>
+    <div class="tracked-actions">
+      ${missing ? '<span class="tracked-warning">Source unavailable</span>' :
+        `<button class="btn soft sm" data-preview="${path}">Preview</button>
+         <a class="icon-btn" href="${esc(fsUrl(rel))}" download title="Download original" aria-label="Download original">${ic("download")}</a>`}
+      <button class="btn ghost sm" data-manage="${esc(id)}">Manage</button>
+    </div>
+    ${product.notice ? `<small class="tracked-warning">${esc(product.notice)}</small>` : ""}
+    ${snapshots ? `<details class="artifact-history" ${expanded ? "open" : ""}>
+      <summary>${ic("clock")}${versions.length} saved ${versions.length === 1 ? "version" : "versions"}${ic("down")}</summary>
+      ${snapshots}</details>` : ""}
+  </article>`;
+}
+
+function showTrackedFiles(page, data) {
+  const target = $("#tracked-items", page);
+  if (!target) return;
+  const signature = JSON.stringify([data, page.dataset.project, state.projects.map(p=>p.title)]);
+  if (data && target._signature === signature) return;
+  target._signature = signature;
+  target._thumbs?.disconnect();
+  if (!data) {
+    target.innerHTML = '<div class="blank" role="alert">Tracked files unavailable. <button class="btn ghost sm">Retry</button></div>';
+    $("button", target).onclick = () => page.reloadArtifacts();
+    return;
+  }
+  const project = page.dataset.project;
+  const items = data.items.filter(x => !project || !x.project || x.project === project);
+  const used = data.stored_bytes ?? data.items.reduce((s,x) => s + x.stored_bytes, 0);
+  const expanded = new Set($$(".artifact-history[open]", target).map(el=>el.closest("[data-product]").dataset.product));
+  target.innerHTML = `<section class="library-section">
+    <h2>Tracking <span>${items.length}</span>${data.limit_bytes ? `<small class="muted">All projects · ${esc(fmtSize(used))} of ${esc(fmtSize(data.limit_bytes))} stored</small>` : ""}</h2>
+    <div class="card tracked-list">${items.length ? items.map(x => trackedArtifactRow(x,expanded.has(x.id))).join("") :
+      `<div class="tracked-empty">${ic("layers")}<div><strong>No tracked files yet</strong>
+        <p>Choose a file or ask an agent to track its output. You can follow any format, including Excalidraw drawings.</p></div></div>`}
+    </div></section>`;
+  for (const b of $$("[data-manage]",target)) {
+    const item = items.find(x => x.id === b.dataset.manage);
+    b.onclick = () => openTrackArtifact(item.rel,item);
+  }
+  target._thumbs = new IntersectionObserver((entries,observer) => {
+    for (const entry of entries) if (entry.isIntersecting) {
+      observer.unobserve(entry.target);
+      loadThumbnail(entry.target);
+    }
+  });
+  for (const b of $$(".tracked-thumb",target)) target._thumbs.observe(b);
+}
+
 function bindArtifacts(page, filter) {
   const dir = page.dataset.folder, project = page.dataset.project;
   const list = $("#artifact-items", page), review = $("#artifact-review", page), status = $("#artifact-status", page);
-  let ticket = 0;
-  const replacing = new Set();
+  const suggestions = $("#artifact-suggestions", page);
+  let ticket = 0, first = true;
+  const replacing = new Set(), tracking = new Set();
+  if ($("#artifact-add",page)) $("#artifact-add",page).onclick = () => openTrackArtifact();
   function replaceFile(name) {
     chooseArtifactReplacement(name, async file => {
       if (!page.isConnected || replacing.has(name)) return;
       replacing.add(name);
       updateButtons();
       try {
-        if (await replaceSharedArtifact(dir, name, file) && page.isConnected) await load();
+        const tracked = page.trackedFiles?.some(x => x.rel === dir + "/" + name) ?? null;
+        if (await replaceSharedArtifact(dir, name, file, tracked) && page.isConnected) await load();
       } catch (e) { toast(e.message, true); }
       finally { replacing.delete(name); updateButtons(); }
     });
@@ -340,6 +470,21 @@ function bindArtifacts(page, filter) {
       b.textContent = b.disabled ? "Replacing…" : "Replace";
       b.onclick = () => replaceFile(b.dataset.replace);
     }
+    for (const b of $$("[data-track-file]", list)) {
+      const rel = b.dataset.trackFile;
+      b.disabled = tracking.has(rel);
+      b.onclick = async () => {
+        if (tracking.has(rel)) return;
+        tracking.add(rel);
+        b.disabled = true;
+        try {
+          const {item} = await post(trackedEndpoint, {rel});
+          toast(item.notice || "Tracking " + base(rel));
+          if (page.isConnected) await load();
+        } catch (e) { toast(e.message, true); }
+        finally { tracking.delete(rel); updateButtons(); }
+      };
+    }
   }
   async function load(manual = false) {
     const request = ++ticket;
@@ -347,26 +492,37 @@ function bindArtifacts(page, filter) {
       review.disabled = true;
       status.textContent = "Requesting a new review…";
     }
-    const [folder, index] = await Promise.all([
+    const [folder, index, data] = await Promise.all([
       api("/api/fs?path=" + encodeURIComponent(dir)).catch(() => null),
-      !review ? null : (manual ? post("/api/project-artifacts/review", {}) : api("/api/project-artifacts", {cache:"no-store"})).catch(() => null)
+      !review ? null : (manual ? post("/api/project-artifacts/review", {}) : api("/api/project-artifacts", {cache:"no-store"})).catch(() => null),
+      state.tracking === false ? null : api(trackedEndpoint, {cache:"no-store"}).catch(() => null)
     ]);
     if (request !== ticket || !page.isConnected) return;
-    const entries = (folder?.items || []).map(x => x.dir
-      ? `<button class="card gc" data-go="${esc(folderRoute(dir + "/" + x.name))}"><span class="gh">
+    page.trackedFiles = data?.items;
+    const tracked = new Set((data?.items || []).map(x => x.rel));
+    showTrackedFiles(page, data);
+    const entries = (folder?.items || []).map(x => {
+      const rel = dir + "/" + x.name;
+      return x.dir
+        ? `<button class="card gc" data-go="${esc(folderRoute(rel))}"><span class="gh">
           ${ic("folder")}<span class="library-title"><b>${esc(x.name)}</b><small>Folder</small></span></span></button>`
-      : artifactCard({...x,rel:dir + "/" + x.name}, true));
-    const projects = (index?.items || []).filter(x => !project || x.project === project).map(x => artifactCard(x));
+        : artifactCard({...x,rel}, true, tracked.has(rel));
+    });
+    $("#shared-items", page).innerHTML = librarySection("Shared folder", entries, !folder ? "Shared files are unavailable."
+      : !review ? "No files in this folder." : "");
     if (review) {
+      const projects = (index?.items || []).filter(x => (!project || x.project === project) && !tracked.has(x.rel)).map(x => artifactCard(x));
       review.disabled = index?.status === "reviewing";
+      review.textContent = index?.status === "unreviewed" ? "Review files" : "Review again";
       status.textContent = review.disabled ? "Codex is reviewing project files…"
+        : index?.status === "unreviewed" ? "Optional review"
         : index?.status !== "ready" ? "Review unavailable. Try again later."
-        : !project && Number.isInteger(index.total) ? `Review complete · ${projects.length} of ${index.total} files selected`
-        : "Review complete";
+        : `Review complete · ${projects.length} to consider`;
+      $("#suggested-items", page).innerHTML = librarySection("Deliverables to consider", projects,
+        index?.status === "ready" ? "No new suggestions." : "");
+      if (first && projects.length && !data?.items?.length) suggestions.open = true;
     }
-    list.innerHTML = librarySection("Shared folder", entries, !folder ? "Shared files are unavailable."
-      : !review ? "No files in this folder." : "")
-      + librarySection("Deliverables", projects, index?.status === "ready" ? "No finished deliverables found." : "");
+    first = false;
     for (const b of $$("[data-preview]", list)) b.onclick = () => previewFile(b.dataset.preview);
     for (const b of $$("[data-go]", list)) b.onclick = () => { location.hash = b.dataset.go; };
     updateButtons();
@@ -375,4 +531,156 @@ function bindArtifacts(page, filter) {
   if (review) review.onclick = () => load(true);
   page.reloadArtifacts = load;
   load();
+}
+
+function artifactFilePicker(form, select, product) {
+  const panel = $(".track-picker",form), list = $(".track-choices",form);
+  const input = form.elements.rel, search = $(".track-search",form);
+  let ticket = 0, folder = "", files = [];
+  const project = product?.project || state.project;
+  const startingFolder = project && project !== GENERAL ? "projects/" + project : "projects";
+  const scope = product ? (product.project ? "projects/" + product.project : "artifacts") : "";
+  const inside = dir => !scope || dir === scope || dir.startsWith(scope + "/");
+  function draw() {
+    const query = search.value.trim().toLowerCase();
+    list.innerHTML = files.filter(x=>x.name.toLowerCase().includes(query)).map(x=>
+      `<button type="button" data-entry="${esc(x.name)}" ${x.dir ? "data-folder" : ""}>
+        ${ic(x.dir ? "folder" : "file")}<span>${esc(x.name)}</span>${x.dir ? ic("chev") : `<small>${esc(fmtSize(x.size))}</small>`}</button>`
+    ).join("") || `<small>${query ? "No matching files." : "This folder is empty."}</small>`;
+    list.scrollTop = 0;
+  }
+  async function browse(dir) {
+    if (!inside(dir)) return;
+    panel.hidden = false;
+    const request = ++ticket;
+    folder = dir;
+    const parts = dir.split("/");
+    $(".track-folders",form).innerHTML = parts.map((part,i) => {
+      const path = parts.slice(0,i+1).join("/");
+      return inside(path) ? `<button type="button" data-browse="${esc(path)}">${esc(part)}</button>` : "";
+    }).filter(Boolean).join(ic("chev"));
+    search.value = "";
+    search.disabled = true;
+    list.textContent = "Loading…";
+    try {
+      const result = await api("/api/fs?path=" + encodeURIComponent(dir), {cache:"no-store"});
+      if (!panel.isConnected || request !== ticket) return;
+      files = result.items;
+      search.disabled = false;
+      draw();
+    } catch {
+      if (request === ticket) list.innerHTML = '<small>Could not open this folder. Choose another folder or enter a path.</small>';
+    }
+  }
+  search.oninput = draw;
+  search.onkeydown = e => { if (e.key === "Enter") e.preventDefault(); };
+  panel.onclick = e => {
+    const b = e.target.closest("button");
+    if (!b) return;
+    if (b.dataset.browse) return browse(b.dataset.browse);
+    if (b.dataset.entry) {
+      const path = folder + "/" + b.dataset.entry;
+      if (b.hasAttribute("data-folder")) return browse(path);
+      select(path);
+      panel.hidden = true;
+    }
+  };
+  $(".track-browse",form).onclick = () => {
+    if (!panel.hidden) { panel.hidden = true; return; }
+    const parent = fileParent(input.value);
+    browse(/^(projects|artifacts)(\/|$)/.test(parent) && inside(parent) && !parent.split("/").some(p=>p.startsWith("."))
+      ? parent : scope || startingFolder);
+  };
+  if (!input.value) browse(scope || startingFolder);
+}
+
+// File previews can open this dialog even when the Artifacts page is not mounted.
+async function openTrackArtifact(rel = "", product = null) {
+  if (state.tracking === false || $("#track-dialog")) return;
+  if (rel && !product) {
+    try {
+      const {items} = await api(trackedEndpoint, {cache:"no-store"});
+      product = items.find(x => x.rel === rel);
+    } catch (e) { return toast(e.message,true); }
+    if ($("#track-dialog")) return;
+  }
+  const dialog = document.createElement("dialog");
+  dialog.id = "track-dialog";
+  dialog.className = "dlg";
+  dialog.setAttribute("aria-labelledby","track-title");
+  dialog.innerHTML = `<form>
+    <h3 id="track-title">${product ? "Manage tracked file" : "Track file"}</h3>
+    <div class="field"><label for="track-rel">Source file</label>
+      <div class="track-path"><input id="track-rel" name="rel" value="${esc(rel)}" required autocomplete="off" spellcheck="false"
+        placeholder="projects/example/drawing.excalidraw"><button class="btn ghost sm track-browse" type="button">Browse</button></div>
+      <small class="muted">${product ? "Choose a new source within the same " + (product.project ? "project." : "shared folder.") :
+        "Enter a workspace path or browse for a file."}</small>
+    </div>
+    <div class="track-picker" hidden>
+      ${product ? "" : `<div class="track-roots"><button type="button" data-browse="projects">${ic("folder")}Projects</button>
+        <button type="button" data-browse="artifacts">${ic("folder")}Shared folder</button></div>`}
+      <nav class="track-folders" aria-label="File location"></nav>
+      <input class="track-search" type="search" placeholder="Find in this folder" aria-label="Find in this folder">
+      <div class="track-choices"></div>
+    </div>
+    <label class="field"><span>Product name</span><input name="label" maxlength="120" value="${esc(product?.title || "")}"
+      placeholder="${esc(base(rel) || "Use the filename")}"></label>
+    <label class="field"><span>Version history</span>
+      <select name="policy">${Object.entries(artifactPolicies).map(([key,[label]])=>`<option value="${key}">${label}</option>`).join("")}</select>
+      <small class="muted" id="track-policy"></small>
+    </label>
+    <div class="setup-error small" role="alert"></div>
+    <menu>${product ? '<button class="btn danger-t sm" type="button" data-stop>Stop tracking</button>' : ""}
+      <button class="btn ghost sm" type="button" data-cancel>Cancel</button>
+      <button class="btn primary sm" type="submit">${product ? "Save" : "Track file"}</button></menu>
+  </form>`;
+  document.body.append(dialog);
+  const form = $("form",dialog), {rel:source,label,policy} = form.elements;
+  const error = $("[role=alert]",form);
+  const updateTitle = () => { label.placeholder = base(source.value) || "Use the filename"; };
+  source.oninput = updateTitle;
+  policy.value = product?.policy || "auto";
+  policy.onchange = () => { $("#track-policy",form).textContent = artifactPolicies[policy.value][1]; };
+  policy.onchange();
+  artifactFilePicker(form, path => { source.value = path; updateTitle(); label.focus(); }, product);
+  $("[data-cancel]",form).onclick = () => dialog.close();
+  dialog.onclose = () => dialog.remove();
+  async function save(remove) {
+    error.textContent = "";
+    const path = source.value.replace(/^(\.\/|workspace\/)/,"");
+    if (!remove && !/^(projects\/[^/]+|artifacts)\/[^/]/.test(path)) {
+      error.textContent = "Choose a file in projects/ or artifacts/.";
+      source.focus();
+      return;
+    }
+    if (!remove && !product && $("#artifacts-page")?.trackedFiles?.some(x => x.rel === path)) {
+      error.textContent = "Already tracked. Choose Manage to edit this product.";
+      return;
+    }
+    if (remove && !confirm(`Stop tracking “${product.title}”? The saved copies will be deleted. The original file will stay in place.`)) return;
+    if (!remove && product?.versions.length && policy.value !== product.policy) {
+      if (policy.value === "latest" && !confirm("Switch to latest only? All saved copies will be deleted. The original file will stay in place.")) return;
+      if (policy.value === "auto" && product.versions.length > 3 && !confirm("Switch to automatic history? Older copies beyond the latest three may be removed.")) return;
+    }
+    const body = remove ? {id:product.id} : {
+      ...(product ? {id:product.id} : {}), rel:path, title:label.value.trim(), policy:policy.value
+    };
+    const controls = [...form.elements].filter(x=>!x.disabled);
+    controls.forEach(x=>x.disabled = true);
+    dialog.oncancel = e => e.preventDefault();
+    try {
+      const result = await post(trackedEndpoint + (remove ? "/remove" : ""),body);
+      dialog.close();
+      toast(remove ? "Tracking stopped" : result.item?.notice || (product ? "Tracking updated" : "Tracking " + base(path)));
+      $("#artifacts-page")?.reloadArtifacts();
+      $("#workspace-page")?.reloadFiles();
+    } catch (e) {
+      error.textContent = e.message;
+      controls.forEach(x=>x.disabled = false);
+      dialog.oncancel = null;
+    }
+  }
+  if (product) $("[data-stop]",form).onclick = () => save(true);
+  form.onsubmit = e => { e.preventDefault(); save(false); };
+  dialog.showModal();
 }

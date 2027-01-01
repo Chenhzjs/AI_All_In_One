@@ -60,19 +60,21 @@ class FileClaims:
         self.projects = root / "projects"
         self.file = state_file
 
-    def _load(self, now: int) -> dict:
+    def _load(self, now: int, *, expired: dict | None = None) -> dict:
         try:
             data = json.loads(self.file.read_text(encoding="utf-8"))
             for project, rows in list(data.items()):
                 for key, row in list(rows.items()):
-                    if row["expires"] <= now:
-                        del rows[key]
-                        continue
                     if key != _key(row["path"]) or type(row["expires"]) is not int:
                         raise ValueError("Invalid file reservation.")
                     for who in [row["owner"], *row["waiting"]]:
                         if not all(isinstance(who[k], str) for k in ("task", "created", "member", "handle")):
                             raise ValueError("Invalid reservation owner.")
+                    if row["expires"] <= now:
+                        if expired is not None:
+                            expired[project, key] = row["owner"]
+                        del rows[key]
+                        continue
                     row["waiting"] = [w for w in row["waiting"] if w["since"] + LEASE_SECONDS > now]
                 if not rows:
                     del data[project]
@@ -97,7 +99,26 @@ class FileClaims:
         """A reviewed isolated write must also respect other tasks' active reservations."""
         return _key(path) in self._load(int(time.time())).get(project, {})
 
-    def change(self, task: dict, member: dict, action: str, paths: list[str]) -> dict:
+    def in_use(self, task: dict, member: str) -> bool:
+        rows = self._load(int(time.time())).get(task.get("project"), {})
+        return any(_local(user, task) and user["member"] == member
+                   for row in rows.values() for user in [row["owner"], *row["waiting"]])
+
+    def renew_work(self, task: dict, member: str, exchange: str) -> None:
+        """Extend only live reservations made for this verified assignment."""
+        now = int(time.time())
+        data = self._load(now)
+        changed = False
+        for row in data.get(task.get("project"), {}).values():
+            owner = row["owner"]
+            if (exchange and row.get("exchange") == exchange and _local(owner, task)
+                    and owner["member"] == member and row["expires"] - now <= LEASE_SECONDS // 3):
+                row["expires"] = now + LEASE_SECONDS
+                changed = True
+        if changed:
+            self._save(data)
+
+    def change(self, task: dict, member: dict, action: str, paths: list[str], *, exchange: str = "") -> dict:
         if action not in ("claim", "release"):
             raise ValueError("Use claim or release.")
         project = task.get("project") or ""
@@ -109,37 +130,57 @@ class FileClaims:
         files = _paths(base, paths)
         user = dict(task=task["id"], created=task.get("created", ""), member=member["id"], handle=member["handle"])
         now = int(time.time())
-        data = self._load(now)
+        expired = {}
+        data = self._load(now, expired=expired if action == "release" else None)
         rows = data.setdefault(project, {})
+        if action == "release":
+            # Preserve paths as the files actually released. Missing rows can also
+            # mean a previous release or cleanup, so never infer expiry from absence.
+            released, timed_out, free, others = [], [], [], {}
+            for key, path in files.items():
+                row = rows.get(key)
+                if not row:
+                    previous = expired.get((project, key))
+                    if previous and _same(previous, user):
+                        timed_out.append(path)
+                    else:
+                        free.append(path)
+                elif _same(row["owner"], user):
+                    del rows[key]
+                    released.append(path)
+                else:
+                    row["waiting"] = [w for w in row["waiting"] if not _same(w, user)]
+                    others.setdefault(_label(row["owner"], task), []).append(path)
+            remaining = [row["path"] for row in rows.values() if _same(row["owner"], user)]
+            self._save(data)
+            note = ("You still hold the other files listed in remaining." if remaining else
+                    "You hold no file reservations in this task. No manual release needed.")
+            return {"ok": True, "action": action, "paths": released, "expired": timed_out,
+                    "already_free": free, "held_by_others": [dict(owner=o, paths=p) for o, p in others.items()],
+                    "remaining": remaining, "note": f"Released {len(released)}. {note}"}
+
         conflicts = {}
         for key, path in files.items():
             row = rows.get(key)
             if not row or _same(row["owner"], user):
                 continue
             row["waiting"] = [w for w in row["waiting"] if not _same(w, user)]
-            if action == "claim":
-                row["waiting"].append(dict(user, since=now))
-                owner = _label(row["owner"], task)
-                conflicts.setdefault(owner, []).append(path)
+            row["waiting"].append(dict(user, since=now))
+            owner = _label(row["owner"], task)
+            conflicts.setdefault(owner, []).append(path)
         if conflicts:
             self._save(data)
             return {"ok": False, "action": action, "paths": [],
                     "conflicts": [dict(owner=o, paths=p) for o, p in conflicts.items()],
                     "note": "No files acquired. Wait for release, then claim again and reread before editing."}
 
-        result = {"ok": True, "action": action, "paths": []}
+        expires = now + LEASE_SECONDS
         for key, path in files.items():
-            if action == "claim":
-                result["expires"] = now + LEASE_SECONDS
-                rows[key] = dict(path=path, owner=user, expires=result["expires"],
-                                 waiting=rows.get(key, {}).get("waiting", []))
-            elif key in rows and _same(rows[key]["owner"], user):
-                del rows[key]
-            else:
-                continue
-            result["paths"].append(path)
+            rows[key] = dict(path=path, owner=user, expires=expires, waiting=rows.get(key, {}).get("waiting", []))
+            if exchange:
+                rows[key]["exchange"] = exchange
         self._save(data)
-        return result
+        return {"ok": True, "action": action, "paths": list(files.values()), "expires": expires}
 
     def view(self, task: dict) -> dict:
         claims, conflicts = {}, {}

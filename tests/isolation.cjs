@@ -17,6 +17,8 @@ async function run(browser, phone) {
   const tasks = ['App','General'].map((title,i)=>({id:'T-000'+(i+1),title,project:i?'':'demo',
     status:'in_progress',priority:'medium',tags:[],activity:[],checklist:[],acceptance:[],description:'Fixture'}));
   const node = {name:'mac',os:'macos',hostname:'fixture',workspace:'/test',tmux:true,gui:[],
+    start_permissions:{claude:{default:'full',modes:[{id:'',label:'CLI default'},
+      {id:'full',label:'Bypass permissions',hint:'Automatic approvals',warn:true}]}},
     presets:['claude','codex'],claude_isolation:true,agent_options:{claude:{agent:'claude',models:['opus'],efforts:['high']}}};
   const id = 'a'.repeat(32), base = '/api/isolation/'+id;
   const session = {id:'tmux:%6',agent:'claude',is_agent:true,kind:'tmux',node:'mac',state:'idle',
@@ -32,6 +34,7 @@ async function run(browser, phone) {
   const api = {
     '/api/hub':{network:false,desktop_apps:false},'/api/tasks':tasks,'/api/sessions':sessions,'/api/nodes':[node],
     '/api/projects':[{slug:'demo',rel:'projects/demo',title:'Demo',tasks:1,open:1,by_status:{in_progress:1}}],
+    '/api/task-exchanges':{items:[],total:0},
     '/api/calls':{active:[],recent:[]},'/api/fs':{items:[]},'/api/settings/translation':{enabled:false},
     '/api/handoffs':[],'/api/stats':[],'/api/shares':{spaces:[],nodes:[]},'/api/history':[],
     '/api/tasks/T-0001/chats':{participants,linked_chats:[]},'/api/tasks/T-0002/chats':{participants:[],linked_chats:[]},
@@ -128,13 +131,16 @@ async function run(browser, phone) {
     await page.selectOption('#am-preset','codex');
     assert(await add.isHidden());
     await page.selectOption('#am-preset','claude');
+    await page.selectOption('#am-permissions','full');
     await add.check();
+    assert(await page.isHidden('#am-permissions') && await page.isDisabled('#am-permissions'));
     assert(await page.isHidden('#am-brief'));
     await shot('add');
     assert(await widths());
     await page.click('#am-go');
     await page.locator('#tp-isolation button').getByText('5 pending').waitFor();
     assert.equal(writes[0].body.isolated,true);
+    assert(!Object.hasOwn(writes[0].body,'permissions'));
     assert(await page.isHidden('#tp-attach'));
     await page.click('.tp-member summary');
     await page.waitForSelector('#tpm-name');
@@ -237,18 +243,22 @@ async function run(browser, phone) {
     await page.click('[data-start="mac|claude"]');
     const isolated = page.locator('#new-isolation input'), start = page.locator('#dlg-new button[value=ok]');
     assert(!await isolated.isChecked());
+    assert.match(await page.textContent('#new-permissions-hint'),/Automatic approvals/);
     await isolated.check();
+    assert(await page.isHidden('#new-permissions'));
     assert(await page.isHidden('#new-cwd'));
     await page.click('#new-mode [data-mode=resume]');
     assert(await isolated.isHidden());
     await page.click('#new-mode [data-mode=new]');
     assert(!await isolated.isChecked());
+    await page.selectOption('#new-permissions','full');
     await isolated.check();
     await page.selectOption('#new-isolation select','demo');
     await start.click();
     await page.locator('#s-isolation button').getByText('1 pending').waitFor();
     assert.equal(writes.at(-1).body.project,'demo');
     assert.equal(writes.at(-1).body.isolated,true);
+    assert(!Object.hasOwn(writes.at(-1).body,'permissions'));
     assert(!Object.hasOwn(writes.at(-1).body,'cwd'));
     assert(await page.isHidden('#composer-attach') && await page.isHidden('#btn-handoff'));
     await page.click('#s-isolation button');

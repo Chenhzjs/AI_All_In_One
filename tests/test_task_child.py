@@ -65,6 +65,46 @@ class TaskChild(unittest.IsolatedAsyncioTestCase):
         with patch.object(self, "ctx", dict(self.ctx, caller="mac/" + self.rows[i]["session"])):
             return await self.invoke("task_files", args, error=error)
 
+    async def test_parent_can_read_launch_mode_but_not_override_it(self):
+        self.hub.nodes["mac"].info.update(name="mac", codex_start_permissions=True)
+        self.hub.start_permissions["codex"].save("full")
+        expected = dict(mode="Full Access", sandbox="danger-full-access", approval="never")
+        self.assertEqual((await self.invoke("list_nodes"))[0]["codex_launch_defaults"], expected)
+        for tool in ("start_agent", "ask_agent"):
+            await self.invoke(tool, dict(self.args, permissions="never"), error=True)
+        self.assertFalse(self.launches)
+
+        async def report(pane):
+            pane["launch_permissions"] = expected
+            self.hub.start_permissions["codex"].save("ask")
+
+        for tool in ("ask_agent", "start_agent"):
+            self.hub.start_permissions["codex"].save("full")
+            self.on_launch = report
+            result = await self.invoke(tool, dict(self.args, prompt="Check settings"))
+            self.assertEqual(result["launch_permissions"], expected)
+            self.assertNotIn("permissions", self.launches[-1])
+            self.assertNotIn("Full Access", self.launches[-1]["prompt"])
+            self.assertEqual((await self.invoke("list_nodes"))[0]["codex_launch_defaults"]["mode"], "Ask for approval")
+
+    async def test_gemini_and_claude_delegation_returns_only_the_requested_launch_mode(self):
+        self.hub.nodes["mac"].info.update(name="mac", permission_presets=["codex", "agy", "claude"])
+        for preset in ("agy", "claude"):
+            self.hub.start_permissions[preset].save("full")
+        info = (await self.invoke("list_nodes"))[0]
+        self.assertEqual(info["codex_launch_defaults"], {"mode": "CLI default"})
+        for preset, label in [("agy", "Auto-approve tools"), ("claude", "Bypass permissions")]:
+            policy = info[preset + "_launch_defaults"]
+            self.assertEqual(policy, dict(mode=label, approval="auto-approve"))
+            async def report(pane):
+                pane["launch_permissions"] = policy
+            self.on_launch = report
+            result = await self.invoke("start_agent", dict(node="mac", preset=preset, prompt="Read", source=self.source))
+            self.assertEqual(result["launch_permissions"], policy)
+            self.assertNotIn("permissions", self.launches[-1])
+            self.assertNotIn(label, self.launches[-1]["prompt"])
+            await self.invoke("ask_agent", dict(self.args, preset=preset, permissions="plan"), error=True)
+
     async def test_cli_can_discover_spawn_arguments_and_recover_instructions(self):
         listing = await self.hub.mcp_one({"id": 1, "method": "tools/list"}, self.ctx)
         schemas = {t["name"]: t["inputSchema"] for t in listing["result"]["tools"]}
@@ -184,16 +224,19 @@ class TaskChild(unittest.IsolatedAsyncioTestCase):
         with patch.dict(self.ctx, caller="mac/tmux:%0"):
             result = await self.invoke(args=dict(node="mac", preset="agy", text="Review", wait=False))
         self.assertEqual(result["session"], "tmux:%4")
+        self.assertNotIn("@", self.launches[-1]["prompt"])
         self.assertTrue((await self.files(4, "claim"))["ok"])
 
     async def test_waiting_call_returns_answer_without_exposing_child_address(self):
         async def answer(pane):
+            pane["launch_permissions"] = {"mode": "CLI default"}
             self.logs[3].append(dict(role="assistant", phase="final_answer", text="Review done " + self.address(3)))
 
         self.on_launch = answer
         with patch("aihub.calls.asyncio.sleep"):
             result = await self.invoke(args=dict(self.args, wait=True, timeout=1))
         self.assertEqual((result["session"], result["status"]), ("tmux:%3", "done"))
+        self.assertEqual(result["launch_permissions"], {"mode": "CLI default"})
         self.assertIn("Review done", result["reply"])
         self.assertIn(f"[AIHub call {result['call_id']} ", self.logs[3][0]["text"])
         self.assertNotIn(self.address(3), str(result))

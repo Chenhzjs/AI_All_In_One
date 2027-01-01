@@ -15,9 +15,10 @@ import time
 import subprocess
 import sys
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 
-from . import agent_settings, antigravity, transcripts
+from . import agent_settings, antigravity, codex_permissions, side_cards, transcripts
 
 AGENT_RE = re.compile(r"(?:^|[/\\\s])(claude|codex|agy|gemini|aider|opencode|cursor-agent|qwen|amp)(?:\.exe|\.js|\.cmd)?(?:\s|$)")
 FMT = "#{pane_id}\t#{session_name}\t#{window_index}\t#{pane_index}\t#{pane_pid}\t#{pane_current_path}\t#{pane_current_command}\t#{session_attached}\t#{window_activity}\t#{@aihub_agent}\t#{@aihub_transcript}\t#{pane_dead}\t#{@aihub_mcp_missing}\t#{session_created}"
@@ -237,7 +238,8 @@ async def codex_server_owner(pane: dict, meta: dict) -> tuple[int, int] | None:
         if (pid != original_pid or pin != f"{created}\tcodex\t{meta['path']}"
                 or not _CODEX_PLAIN_SESSION.fullmatch(session) or not command
                 or any(p != client and other == cmd for p, (_, other) in table.items())
-                or not await asyncio.to_thread(transcripts.codex_pinned_launch, meta, created, command[1].strip())):
+                or not await asyncio.to_thread(transcripts.codex_pinned_launch, meta, created,
+                                               _codex_launch_prompt(command[1].strip()))):
             return None
     elif not ((pane.get("resume_thread") == meta["conversation"] == _codex_resume_thread(cmd, session))
               or (marker and marker == _task_marker(cmd, session, meta["path"])
@@ -252,7 +254,40 @@ async def codex_server_owner(pane: dict, meta: dict) -> tuple[int, int] | None:
     return (client, server) if server else None
 
 
-def _owned_chat(agent: str, cwd: str, pids, files) -> dict | None:
+def _codex_side_owner(matches, pinned, pids, files):
+    """A TUI keeps /side rollouts open even after the user returns to the main chat."""
+    by_path = {m["path"]: m for m in matches}
+    main = by_path.get(pinned)
+    writers = [{path for name, path in files.get(pid, ()) if name == "codex"} for pid in pids]
+    # The same process must hold the exact pin and every child. A second CLI, a
+    # mismatched cwd or an unverified file makes this exception inapplicable.
+    if not main or len(by_path) != len(matches) or list(filter(bool, writers)) != [set(by_path)]:
+        return None
+    for path, meta in by_path.items():
+        try:
+            with Path(path).open("rb") as stream:
+                header = json.loads(stream.readline(262145))
+        except (OSError, ValueError, RecursionError):
+            return None
+        if not isinstance(header, dict) or header.get("type") != "session_meta":
+            return None
+        info = header.get("payload")
+        if (not isinstance(info, dict) or info.get("source") != "cli" or info.get("originator") != "codex-tui"
+                or info.get("id") != meta["id"] or info.get("cwd") != meta["cwd"]):
+            return None
+        if path == pinned:
+            if info.get("thread_source") != "user" or info.get("attached_thread"):
+                return None
+        else:
+            base = info.get("history_base")
+            if (info.get("thread_source") != "tui_side_chat" or info.get("attached_thread") is not True
+                    or info.get("forked_from_id") != main["id"] or not isinstance(base, dict)
+                    or base.get("thread_id") != main["id"]):
+                return None
+    return main
+
+
+def _owned_chat(agent: str, cwd: str, pids, files, *, pinned=None) -> dict | None:
     candidates = {value for pid in pids for name, value in files.get(pid, ()) if name == agent}
     if agent != "codex" and len(candidates) != 1:
         return None
@@ -265,7 +300,19 @@ def _owned_chat(agent: str, cwd: str, pids, files) -> dict | None:
                 matches.append(meta)
         except (OSError, ValueError, KeyError):
             continue
+    if agent == "codex" and pinned and len(matches) > 1:
+        return _codex_side_owner(matches, pinned, pids, files)
     return matches[0] if len(matches) == 1 else None
+
+
+def _codex_launch_prompt(arguments: str) -> str:
+    """Strip only known launch flags in the order emitted by Node._with_options."""
+    for flags in codex_permissions.FLAGS.values():
+        if flags and arguments.startswith(" ".join(flags) + " "):
+            arguments = arguments[len(" ".join(flags)) + 1:]
+            break
+    return re.sub(r"^(?:-m [\w.:\[\]-]+ )?(?:-c model_reasoning_effort=[\w.:\[\]-]+ )?"
+                  r"(?:-c service_tier=(?:priority|default) )?", "", arguments, count=1)
 
 
 def _codex_resume_thread(command: str, session: str) -> str:
@@ -277,7 +324,12 @@ def _codex_resume_thread(command: str, session: str) -> str:
     if (len(argv) < 3 or os.path.basename(argv[0]) != "codex" or argv[1] != "resume"
             or session != "codex-resume-" + argv[2] or not re.fullmatch(r"[0-9a-f-]{36}", argv[2])):
         return ""
-    if (len(argv) - 3) % 2 or any(flag not in ("-m", "-c") for flag in argv[3::2]):
+    options = argv[3:]
+    for flags in (*codex_permissions.FLAGS.values(), ("--ask-for-approval", "on-request")):
+        if flags and tuple(options[:len(flags)]) == flags:
+            options = options[len(flags):]
+            break
+    if len(options) % 2 or any(flag not in ("-m", "-c") for flag in options[::2]):
         return ""
     return "codex:" + argv[2]
 
@@ -373,7 +425,7 @@ async def list_panes(*, verify_conversations: bool = False) -> list[dict]:
         for p in panes:
             if p["pane"] not in owners:
                 continue
-            meta = _owned_chat(p["agent"], p["cwd"], owners[p["pane"]], files)
+            meta = _owned_chat(p["agent"], p["cwd"], owners[p["pane"]], files, pinned=p["transcript"])
             writer = bool(meta)
             conflict = any(files.get(pid) for pid in owners[p["pane"]])
             if p["pane"] in launches and not p.get("transcript"):
@@ -410,7 +462,9 @@ async def list_panes(*, verify_conversations: bool = False) -> list[dict]:
                     p["conversation_alive"] = True
     # live status for agent panes from the bottom of their screens (cheap: ~25 lines each)
     agents = [p for p in panes if p["is_agent"] and (not verify_conversations or p["conversation_alive"])]
-    screens = await asyncio.gather(*(capture(p["pane"], 0 if verify_conversations else 25) for p in agents),
+    positions = {p["pane"]: PaneCursor() for p in agents if verify_conversations and p["agent"] == "agy"}
+    screens = await asyncio.gather(*(capture(p["pane"], 0, positions[p["pane"]]) if p["pane"] in positions
+                                     else capture(p["pane"], 0 if verify_conversations else 25) for p in agents),
                                    return_exceptions=True)
     for p, scr in zip(agents, screens):
         p["state"] = screen_state(scr) if isinstance(scr, str) else None
@@ -418,9 +472,17 @@ async def list_panes(*, verify_conversations: bool = False) -> list[dict]:
             if (fast := _codex_fast(scr)) is not None:
                 p["fast_active"] = fast
         if p["agent"] == "agy":
-            p["state"] = _agy_state(scr if isinstance(scr, str) else "", p.get("native_busy", False))
+            p["state"] = _agy_state(scr if isinstance(scr, str) else "", p.get("native_busy", False),
+                                    positions.get(p["pane"]))
         if verify_conversations:
             p["conversation_state"] = p["state"] if p["agent"] == "agy" else conversation_terminal_state(p["agent"], scr if isinstance(scr, str) else "")
+        # Native cards can hide the composer or leave the main prompt visible
+        # beneath them. Neither layout is available for a regular delivery.
+        if isinstance(scr, str) and side_cards.visible(p["agent"], scr):
+            p["native_side"] = True
+            p["state"] = "busy"
+            if verify_conversations:
+                p["conversation_state"] = "busy"
     return panes
 
 
@@ -446,9 +508,66 @@ def transcript_for(p: dict) -> transcripts.Transcript | None:
     return transcripts.read(path, agent) if path else None
 
 
-async def capture(pane: str, lines: int = 200) -> str:
+@dataclass
+class PaneCursor:
+    """Physical cursor for one capture. A PID pins reads used for actual input."""
+    pid: str = ""
+    x: int = 0
+    y: int | None = None
+    width: int = 0
+    visible: bool = True
+
+
+async def capture(pane: str, lines: int = 200, cursor: PaneCursor | None = None) -> str:
+    if cursor is not None:
+        # tmux reports physical rows. -J joins soft wraps and would shift the cursor
+        # into a different row. Read geometry and the visible pane in one command.
+        fmt = ("#{pane_id} #{pane_pid} #{cursor_x} #{cursor_y} #{pane_width} #{pane_height} "
+               "#{cursor_flag} #{pane_in_mode} #{pane_dead} #{synchronize-panes} #{bracket_paste_flag}")
+        out = await run("display-message", "-p", "-t", pane, fmt, ";", "capture-pane", "-p", "-t", pane)
+        header, _, screen = out.partition("\n")
+        fields = header.split()
+        if len(fields) != 11 or fields[0] != pane or not all(s.isdigit() for s in fields[1:6]):
+            raise TerminalCheckError("Could not verify the terminal cursor.")
+        x, y, width, height = map(int, fields[2:6])
+        visible, mode, dead, sync, bracket = fields[6:]
+        if (screen.count("\n") != height or not screen.endswith("\n") or x >= width or y >= height
+                or (cursor.pid and (fields[1] != cursor.pid or mode != "0" or dead != "0"
+                                    or sync not in ("0", "off") or bracket != "1"))):
+            raise TerminalCheckError("The terminal process, focus or input mode changed.")
+        # A modal can hide the cursor. It must remain readable, but cannot
+        # serve as evidence for pasting into the underlying prompt.
+        cursor.x, cursor.y, cursor.width = x, y, width
+        cursor.visible = visible == "1" and mode == "0" and dead == "0"
+        return screen[:-1]
     out = await run("capture-pane", "-p", "-J", "-t", pane, "-S", f"-{lines}")
     return out.rstrip("\n")
+
+
+_OSC = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_SGR = re.compile(r"\x1b\[[0-9;:]{0,96}m")
+
+
+async def _terminal_snapshot(pane: str, *, lines: int = 200) -> tuple[str, str | None]:
+    """Keep the normal screen authoritative, including for approval hashes."""
+    # Queue both reads in one tmux invocation to minimize skew during redraws.
+    separator = uuid.uuid4().hex
+    args = ("capture-pane", "-p", "-J", "-t", pane, "-S", f"-{lines}")
+    try:
+        pair = await run(*args, ";", "display-message", "-p", "-t", pane, separator, ";", *args, "-e")
+    except RuntimeError:
+        return await capture(pane, lines), None
+    plain, found, colors = pair.partition(separator + "\n")
+    if not found:
+        return await capture(pane, lines), None
+    plain = plain.rstrip("\n")
+    # tmux may include hidden hyperlink targets (OSC 8). Only SGR formatting
+    # for this exact visible text can leave the node.
+    colors = _OSC.sub("", colors.rstrip("\n"))
+    if (colors == plain or len(colors) > 512_000 or "\x1b" in plain
+            or _SGR.sub("", colors) != plain):
+        return plain, None
+    return plain, colors
 
 
 # "· 1 shell ·" = Claude Code still has a background shell; its final answer comes after that finishes
@@ -489,26 +608,86 @@ def _codex_fast(screen: str) -> bool | None:
     return bool(match[1]) if match else None
 
 
+class TerminalCheckError(ValueError):
+    """A fixed diagnostic safe to return to the sender without terminal output."""
+
+
+def _mac_claude_owner(root: Path, pane_pid: str, target: str, meta: dict) -> tuple | None:
+    # The launcher can be a shell wrapper. Match a descendant in this exact pane,
+    # including its start time (Claude records Darwin lstart in UTC), not a launch flag.
+    result = subprocess.run(["/bin/ps", "-A", "-o", "pid=,ppid=,lstart="],
+                            env=dict(os.environ, TZ="UTC", LC_ALL="C"), capture_output=True,
+                            text=True, timeout=3, check=True)
+    table = {}
+    for line in result.stdout.splitlines():
+        pid, parent, started = line.split(None, 2)
+        table[int(pid)] = (int(parent), started.strip())
+    if int(pane_pid) not in table:
+        raise ValueError
+    owner = None
+    for pid in _pane_processes(int(pane_pid), table):
+        path = root / f"{pid}.json"
+        if path.is_symlink():
+            raise ValueError
+        try:
+            with path.open("rb") as record:
+                entry = json.loads(record.read(16384))
+        except FileNotFoundError:
+            continue
+        started = table[pid][1]
+        if (owner or not isinstance(entry, dict) or entry.get("pid") != pid
+                or entry.get("pidDomain") != "darwin" or entry.get("procStart") != started
+                or entry.get("kind") != "interactive" or entry.get("entrypoint") != "cli"
+                or entry.get("tmux") != target or f"claude:{entry.get('sessionId')}" != meta["conversation"]
+                or not isinstance(entry.get("cwd"), str) or not os.path.samefile(entry["cwd"], meta["cwd"])):
+            raise ValueError
+        owner = (pane_pid, pid, started, target)
+    return owner
+
+
+async def claude_relay_owner(ref: str, meta: dict) -> tuple | None:
+    """Return live CLI identity, or None for clients without a native registration."""
+    if sys.platform != "darwin":
+        return None
+    root = transcripts.claude_home() / "sessions"
+    if not root.is_dir():
+        return None
+    try:
+        fmt = "#{pane_pid}\t#{session_name}:#{window_id}.#{pane_id}"
+        pid, target = (await run("display-message", "-p", "-t", ref, fmt)).strip().split("\t")
+        if not pid.isdigit() or not target.endswith("." + ref) or root.is_symlink():
+            raise ValueError
+        return await asyncio.to_thread(_mac_claude_owner, root, pid, target, meta)
+    except (KeyError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        raise TerminalCheckError("Could not verify Claude's live session. Check the linked chat in Terminal.") from exc
+
+
 async def check_restart(pane: dict) -> None:
-    """Recheck the input just before closing. Do not lose terminal drafts, queued work or approvals."""
+    """Recheck before closing. Do not lose terminal drafts, queued work or approvals."""
+    await check_idle_input(pane, require_history=bool(pane.get("pin_only")))
+
+
+async def check_idle_input(pane: dict, *, require_history: bool) -> None:
     ref, agent = pane["pane"], pane["agent"]
     screen = await capture(ref, 0)
+    if side_cards.visible(agent, screen):
+        raise TerminalCheckError("Leave the native side chat first.")
     footer = "\n".join(screen.splitlines()[-12:])
     props = await run("display-message", "-p", "-t", ref, "#{pane_in_mode} #{cursor_x}")
     mode, cursor = props.split()
     if (mode != "0" or conversation_terminal_state(agent, screen) != "idle" or
             re.search(r"Queued follow-up inputs|enter to (?:select|confirm)|esc to (?:dismiss|go back)", footer, re.I)):
-        raise ValueError("Check the terminal and wait for an idle conversation before restarting.")
+        raise TerminalCheckError("Check the terminal and wait for an idle conversation.")
     markers = CONVERSATION_PROMPTS.get(agent, (">", "❯", "›"))
     row = next((line for line in reversed(footer.splitlines()) if line.lstrip(" \t│").startswith(markers)), "")
     field = row.lstrip(" \t│")
     content = field[1:].strip().rstrip("│").strip()
     if (not row or int(cursor) > len(row) - len(field) + 2 or (content and not re.fullmatch(
             r"Ask Codex to do anything|Type (?:a |your )?message(?: here)?[.…]*|Ask anything[.…]*", content, re.I))):
-        raise ValueError("Check the terminal for an unsent draft before restarting.")
-    if pane.get("pin_only"):
+        raise TerminalCheckError("Check the terminal for an unsent draft.")
+    if require_history:
         # Even the original process arguments can have gone stale after an in-CLI /new or /resume.
-        # Before closing such a terminal also require actual history on the current screen.
+        # Without native identity, also require actual history on the current screen.
         log = transcript_for(pane)
         recent = log.page(limit=30)["messages"] if log else []
         visible = re.sub(r"\W", "", screen).casefold()
@@ -518,40 +697,110 @@ async def check_restart(pane: dict) -> None:
             if any(tail[i:i + 24] in visible for i in range(0, len(tail) - 23, 24)):
                 break
         else:
-            raise ValueError("Could not confirm the resumed chat on screen. Check the terminal before restarting.")
+            raise TerminalCheckError("Could not match recent chat history on screen. Check the linked chat in Terminal.")
 
 
 _AGY_JOB = re.compile(r"●\s+\[\d{2}:\d{2}:\d{2}\]\s+.+\s+running", re.I)
+_AGY_CHILD = re.compile(
+    r"●\s+Agent\(.+\)\s+·\s+Gemini[ -]\w.*\s+·\s+"
+    r"(?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s", re.I)
+# The optional /agents shortcut belongs to the count, not the model name.
+_AGY_CHILD_COUNT = re.compile(
+    r"(?:^|·)\s*([1-9]\d{0,2}) subagent(?:\(s\)|s)?(?:\s+·\s+/agents)?(?=\s*(?:·|$))", re.I)
 
 
-def agy_frame(screen: str) -> tuple[list[str], list[str], str] | None:
-    """Split Gemini's bottom frame into text above the input, input lines, and controls."""
+def agy_model_status(status: str) -> bool:
+    """Named models can display effort in parentheses or after a separator."""
+    status = _AGY_CHILD_COUNT.sub("", status).strip()
+    status = re.sub(r"^(?:\? for shortcuts|esc to cancel)\s+(?:·\s+)?", "", status, flags=re.I)
+    # The CLI can append a /tasks shortcut to the background job count.
+    status = re.sub(r"\s+·\s+\d+ task(?:\(s\)|s)?(?:\s+·\s+/tasks)?$", "", status, flags=re.I)
+    # Managed Gemini profiles wrap the model and add an /agents shortcut.
+    if profile := re.fullmatch(rf"{agent_settings.AGY_PROGRESS_NAME}\s+\((Gemini [^\n]+)\)(?:\s+/agents)?", status):
+        status = profile[1]
+    effort = r"(?:extra high|high|medium|low|minimal|max|default)"
+    return bool(re.search(r"\bGemini(?:\s+|-)\d", status, re.I) or re.fullmatch(
+        r"Gemini [\w.-]+(?: [\w.-]+){0,2}\s+"
+        rf"(?:\({effort}\)(?: · [\w.-]+)?|·\s+{effort})", status, re.I))
+
+
+_AGY_OVERLAY = re.compile(
+    r"^[ \t│]*(?:[>❯›»▶]|\d+[.)]\s+|\[[ xX]\]\s+|Question \d+/\d+|"
+    r"(?:Allow|Approve|Deny|Reject|Confirm|Trust|Select|Choose|Navigate|Write-in)\b)|"
+    r"\b(?:enter(?:/esc)? (?:to )?(?:select|confirm|submit|accept|approve|dismiss|choose)|"
+    r"esc (?:to )?(?:dismiss|go back)|type to search workspace files|press enter|"
+    r"requires your approval|allow once|always allow|yes, i trust)\b", re.I | re.M)
+
+
+def _agy_body(lines, top, bottom, status):
+    body = lines[top + 1:bottom]
+    if not body:
+        return None
+    if body[0].lstrip().startswith("│"):
+        # Earlier clients enclose every line of the input in vertical rules.
+        if not all(re.fullmatch("│.*│", line.strip()) for line in body):
+            return None
+        body = [line.strip()[1:-1] for line in body]
+    first = body[0].lstrip()
+    if not re.match(r"^>(?:\s|$)", first):
+        return None
+    return lines[:top], [first[1:], *body[1:]], status
+
+
+def agy_frame(screen: str, cursor: PaneCursor | None = None) -> tuple[list[str], list[str], str] | None:
+    """Locate the focused editor. Without physical coordinates only trust known layouts."""
+    if cursor and cursor.y is not None:
+        lines = screen.split("\n")
+        if not cursor.visible or not (0 < cursor.y < len(lines) - 1 and cursor.width >= 3):
+            return None
+        # The prompt can span several rows. The surrounding full-width rules move
+        # with the editor as panels appear, disappear or wrap below it.
+        rules = {"─" * cursor.width, "━" * cursor.width}
+        top = next((i for i in range(cursor.y - 1, -1, -1) if lines[i] in rules), None)
+        bottom = next((i for i in range(cursor.y + 1, len(lines)) if lines[i] in rules), None)
+        if top is None or bottom is None or lines[top] != lines[bottom] or lines[cursor.y] in rules:
+            return None
+        controls = "\n".join(lines[bottom + 1:]).strip()
+        # Treat everything below the editor as controls, never as draft text.
+        # Require a Gemini footer but do not parse model names, job counts or timers.
+        if (not re.search(r"\bGemini\b|\? for shortcuts|esc to (?:cancel|stop|interrupt)", controls, re.I)
+                or _AGY_OVERLAY.search(controls) or CONVERSATION_ATTENTION_RE.search(controls)
+                or CONVERSATION_PICKER_RE.search(controls)):
+            return None
+        return _agy_body(lines, top, bottom, controls)
+
     lines = screen.rstrip().splitlines()
     if len(lines) < 4 or not re.fullmatch(r"[─━]{3,}", lines[-2].strip()):
         return None
     status = lines[-1].strip()
     rule = lines[-2].strip()
     bottom = len(lines) - 2
-    # A running shell adds a separate, ruled task panel *below* the composer.
-    # Accept only the native timestamped rows, never arbitrary intervening text,
-    # action buttons, approval menus or an older prompt from scrollback.
-    if re.search(r"\bGemini(?:\s+|-)\d", status, re.I) and _AGY_JOB.fullmatch(lines[bottom - 1].strip()):
-        bottom -= 1
-        while bottom > 0 and _AGY_JOB.fullmatch(lines[bottom].strip()):
+    # Shell jobs and child agents share a ruled panel below the composer.
+    # Never skip unrecognised rows, including selection or approval controls.
+    counts = _AGY_CHILD_COUNT.findall(status)
+    if counts or _AGY_JOB.fullmatch(lines[bottom - 1].strip()):
+        if not agy_model_status(status) or len(counts) > 1:
+            return None
+        children = 0
+        while bottom > 0:
             bottom -= 1
-        if lines[bottom].strip() != rule:
+            row = lines[bottom].strip()
+            if row == rule:
+                break
+            if _AGY_CHILD.fullmatch(row):
+                children += 1
+            elif not _AGY_JOB.fullmatch(row):
+                return None
+        if not bottom or children != (int(counts[0]) if counts else 0):
             return None
     for i in range(bottom - 2, -1, -1):
         if lines[i].strip() == rule:
-            first = lines[i + 1].lstrip()
-            if not re.match(r"^>(?:\s|$)", first):
-                return None
-            return lines[:i], [first[1:], *lines[i + 2:bottom]], status
+            return _agy_body(lines, i, bottom, status)
     return None
 
 
-def agy_composer(screen: str) -> tuple[list[str], str] | None:
-    frame = agy_frame(screen)
+def agy_composer(screen: str, cursor: PaneCursor | None = None) -> tuple[list[str], str] | None:
+    frame = agy_frame(screen, cursor)
     return frame[1:] if frame else None
 
 
@@ -608,8 +857,28 @@ def agy_question(screen: str) -> dict | None:
             "read_only": not complete or len(choices) > 9 or cursor > len(choices)}
 
 
-def _agy_state(screen: str, native_busy: bool = False) -> str:
-    box = agy_composer(screen)
+def agy_file_picker(screen: str) -> bool:
+    """Recognize the active empty @ menu, never a quote in a transcript or draft."""
+    if "Type to search workspace files" not in screen:
+        return False
+    rows = [s.strip() for s in screen.rstrip().splitlines()[-8:] if s.strip()]
+    if rows and rows[-1].startswith("Gemini") and agy_model_status(rows[-1]):
+        rows.pop()
+    if len(rows) < 3 or not re.fullmatch(r"[─━]{3,}", rows[-3]):
+        return False
+    if not re.fullmatch(r">\s+Type to search workspace files(?:\.\.\.|…)\s+File\s+"
+                        r"Keep typing to filter files or directories", rows[-2]):
+        return False
+    # CLI versions vary in the optional Tab/Esc hints and right-hand model label.
+    footer = rows[-1].split("Gemini ", 1)[0].strip()
+    return bool(re.fullmatch(r"[↑↓/ ]*Navigate\s+·\s+enter Select(?:\s+·\s+(?:esc|tab) [\w -]+)*", footer, re.I))
+
+
+def _agy_state(screen: str, native_busy: bool = False, cursor: PaneCursor | None = None) -> str:
+    if agy_file_picker(screen):
+        # Still block submission. Enter would select a file, not send the message.
+        return "attention"
+    box = agy_composer(screen, cursor)
     if box:
         # A pasted review may itself discuss approval prompts or keyboard shortcuts.
         body, footer = box
@@ -630,6 +899,20 @@ def _agy_state(screen: str, native_busy: bool = False) -> str:
     return "starting"
 
 
+def claude_folded_busy(screen: str) -> int | None:
+    """A folded multiline paste temporarily replaces Claude's interrupt hint."""
+    tail = [line.strip() for line in screen.rstrip().splitlines()[-7:]]
+    if len(tail) < 5 or tail[-1] != "paste again to expand":
+        return None
+    if not all(re.fullmatch("─{3,}", tail[i]) for i in (-4, -2)):
+        return None
+    match = re.fullmatch(r"❯\s+\[Pasted text #\d+ \+([\d,]+) lines?\]", tail[-3])
+    if not match or not any(re.match(r"[·✢✳✽✶✻]\s+[A-Za-z]+ing…", line) for line in tail[-7:-4]):
+        return None
+    count = match[1].replace(",", "")
+    return int(count) if 0 < len(count) <= 6 else None
+
+
 def conversation_terminal_state(agent: str, screen: str) -> str:
     """Classify only the visible provider pane. Unknown frames are never ready."""
     if agent == "agy":
@@ -641,7 +924,7 @@ def conversation_terminal_state(agent: str, screen: str) -> str:
     if (CONVERSATION_PICKER_RE.search(screen) or CONVERSATION_ATTENTION_RE.search(footer)
             or SUBMIT_FOOTER_RE.search(footer)):
         return "attention"
-    if CONVERSATION_BUSY_RE.search(footer):
+    if CONVERSATION_BUSY_RE.search(footer) or (agent == "claude" and claude_folded_busy(footer)):
         return "busy"
     for line in footer.splitlines():
         words = line.lstrip(" \t│").split(maxsplit=1)
@@ -659,21 +942,30 @@ def screen_state(screen: str) -> str:
 
 
 async def read(pane: str, since=None, before=None, limit=transcripts.MAX_MESSAGES,
-               screen: bool = True, screen_hash: str = "") -> dict:
+               screen: bool = True, screen_hash: str = "", ansi: bool = False, ansi_hash: str = "") -> dict:
     """Messages are paged (see transcripts.page). The screen is omitted when not wanted or unchanged."""
     p = await pane_info(pane)
     tr = transcript_for(p)
-    scr = await capture(pane)
+    styled = ansi and screen and before is None
+    scr, colors = await _terminal_snapshot(pane) if styled else (await capture(pane), None)
     h = hashlib.md5(scr.encode()).hexdigest()[:12]
     out = {"session": p, "state": screen_state(scr), "screen_hash": h,
            "screen": scr if (screen and h != screen_hash) or not tr else None,
            "title": tr.title if tr else None, "transcript": str(tr.path) if tr else None, "messages": None}
+    if styled:
+        # Color-only changes, e.g. a moving selection, leave the plain hash intact.
+        version = hashlib.sha256((colors or scr).encode()).hexdigest()[:16]
+        out["ansi_hash"] = version
+        out["screen_ansi"] = colors if version != ansi_hash or out["screen"] is not None else None
     if tr:
         out.update(tr.page(since=since, before=before, limit=limit))
     if p["agent"] == "agy":
         out["state"] = _agy_state(scr, p.get("native_busy", False))
-        if out["state"] == "attention" and before is None and (question := agy_question(scr)):
-            out["question"] = question
+        if out["state"] == "attention" and before is None:
+            if agy_file_picker(scr):
+                out["file_picker"] = True
+            elif question := agy_question(scr):
+                out["question"] = question
         live = out["state"] == "busy" and before is None
         out["draft"] = (getattr(tr, "draft", "") or "") if live else ""
         out["activity"] = (getattr(tr, "activity", "") or "") if live else ""
@@ -684,14 +976,19 @@ async def read(pane: str, since=None, before=None, limit=transcripts.MAX_MESSAGE
         state = conversation_terminal_state("codex", scr)
         if state != "starting":
             out["state"] = state
+    if p.get("native_side"):
+        out["state"] = "busy"
     return out
 
 
 async def send(pane: str, text: str, submit: bool = True) -> None:
     """Paste text as one bracketed paste (keeps newlines inside the prompt), then press Enter."""
-    if text and (await run("display-message", "-p", "-t", pane, "#{@aihub_agent}")).strip() == "agy":
-        state = _agy_state(await capture(pane, 0))
-        if state in {"attention", "starting"}:
+    agent = (await run("display-message", "-p", "-t", pane, "#{@aihub_agent}")).strip() if text else ""
+    if agent in ("agy", "codex", "claude"):
+        screen = await capture(pane, 0)
+        if side_cards.visible(agent, screen):
+            raise ValueError("Leave the native side chat before sending to the main chat.")
+        if agent == "agy" and _agy_state(screen) in {"attention", "starting"}:
             raise ValueError("Gemini is not ready. Check the Terminal tab and respond to the CLI prompt first.")
     if text:
         await paste(pane, text)
@@ -707,7 +1004,8 @@ async def paste(pane: str, text: str) -> None:
 
 
 def validate_terminal_text(text: str) -> None:
-    if not isinstance(text, str) or not 1 <= len(text) <= 4096 or not text.isprintable():
+    # A full-width IME space is a visible column gap, but fails str.isprintable().
+    if not isinstance(text, str) or not 1 <= len(text) <= 4096 or not text.replace("\u3000", " ").isprintable():
         raise ValueError("Type up to 4096 printable characters. Use Enter separately.")
 
 
@@ -758,6 +1056,12 @@ async def launch(cmd: str, cwd: str, prompt: str = "", name: str = "", node: str
             and re.fullmatch(r"t-\d+-codex-[0-9a-f]{16}|codex-resume-[0-9a-f-]{36}", name)
             and agent_settings.mac_mcp_server(agent).get("url") == "http://127.0.0.1:8765/mcp"):
         argv += ["-c", f'mcp_servers.aihub.http_headers.X-AIHub-Caller="mac/{name}"']
+    # agy resumes with the saved profile. Switching agents in the TUI can fork
+    # the conversation, so only select our managed profile for a new chat.
+    if agent == "agy" and node == "mac" and "--conversation" in argv and "--agent" in argv:
+        index = argv.index("--agent")
+        if index + 1 < len(argv) and re.fullmatch(agent_settings.AGY_PROGRESS_NAME, argv[index + 1]):
+            del argv[index:index + 2]
     if prompt and agent == "agy":
         # Let agy present its own workspace trust prompt before processing the message.
         argv += ["--prompt-interactive", prompt]
@@ -768,6 +1072,8 @@ async def launch(cmd: str, cwd: str, prompt: str = "", name: str = "", node: str
     name = re.sub(r"[^A-Za-z0-9_-]", "-", name or f"{agent}-{time.strftime('%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}")
     env = ["-e", f"AIHUB_CALLER={node}/{name}"] if node else []  # lets MCP clients identify this agent to the hub
     env += ["-e", f"PATH={os.environ.get('PATH', '')}"]  # the node's PATH (incl. nvm etc.), not the tmux server's
+    if node == "mac" and agent == "claude":
+        env += ["-e", "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY=1"]
     missing_mcp = (sys.platform == "darwin" and agent in ("codex", "agy")
                    and not agent_settings.mac_mcp_server(agent))
     pane = (await run("new-session", "-d", "-P", "-F", "#{pane_id}", "-s", name, "-c", cwd, *env,

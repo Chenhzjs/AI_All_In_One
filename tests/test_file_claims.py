@@ -59,9 +59,75 @@ class FileClaimsTest(unittest.TestCase):
         self.assertEqual(self.claims.view(dict(peer, created="new task")), self.empty)
         (self.base.parent / "other").mkdir()
         self.assertTrue(self.claims.change(dict(peer, project="other"), self.b, "claim", ["main"])["ok"])
-        self.claims.change(peer, self.b, "release", ["main"])
+        result = self.claims.change(peer, self.b, "release", ["main"])
+        self.assertEqual(result["held_by_others"], [dict(owner="T-0001", paths=["main"])])
+        self.assertEqual(result["remaining"], [])
+        self.assertNotIn("@codex", str(result))
+        self.assertNotIn("private", str(result))
         self.assertFalse(self.claims.view(self.task)["conflicts"])
         self.assertTrue(self.claims.view(self.task)["claims"])
+
+    def test_release_after_expiry_and_retry_reports_no_residual_lock(self):
+        with patch("aihub.file_claims.time.time", return_value=1000) as clock:
+            claim = self.claims.change(self.task, self.b, "claim", ["demo.py"])
+            clock.return_value = claim["expires"]
+            restarted = FileClaims(self.root, self.file)
+            result = restarted.change(self.task, self.b, "release", ["./demo.py", "DEMO.py"])
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["paths"], [])
+            self.assertEqual(result["expired"], ["demo.py"])
+            self.assertEqual(result["already_free"], [])
+            self.assertEqual(result["remaining"], [])
+            self.assertIn("No manual release needed", result["note"])
+            again = restarted.change(self.task, self.b, "release", ["demo.py"])
+            self.assertEqual(again["paths"], [])
+            self.assertEqual(again["expired"], [])
+            self.assertEqual(again["already_free"], ["demo.py"])
+            self.assertEqual(again["remaining"], [])
+            self.assertFalse(restarted.in_use(self.task, self.b["id"]))
+
+    def test_mixed_release_preserves_other_owners_and_lists_own_remaining_files(self):
+        with patch("aihub.file_claims.time.time", return_value=1000) as clock:
+            self.claims.change(self.task, self.b, "claim", ["slow", "reassigned"])
+            clock.return_value += 30
+            self.claims.change(self.task, self.b, "claim", ["done", "more"])
+            self.claims.change(self.task, self.a, "claim", ["other", "private"])
+            self.assertFalse(self.claims.change(self.task, self.b, "claim", ["other"])["ok"])
+            clock.return_value = 2800
+            result = self.claims.change(self.task, self.b, "release", ["done", "slow", "absent", "other"])
+            self.assertEqual(result["paths"], ["done"])
+            self.assertEqual(result["expired"], ["slow"])
+            self.assertEqual(result["already_free"], ["absent"])
+            self.assertEqual(result["held_by_others"], [dict(owner="@codex", paths=["other"])])
+            self.assertEqual(result["remaining"], ["more"])
+            self.assertNotIn("private", str(result))
+            self.assertFalse(self.claims.view(self.task)["conflicts"])
+            self.assertTrue(self.claims.change(self.task, self.a, "claim", ["reassigned"])["ok"])
+            late = self.claims.change(self.task, self.b, "release", ["reassigned"])
+            self.assertEqual(late["held_by_others"], [dict(owner="@codex", paths=["reassigned"])])
+            self.assertEqual(late["expired"], [])
+            self.assertEqual(late["paths"], [])
+            self.assertTrue(self.claims.reserved("demo", "reassigned"))
+
+    def test_work_checkpoints_never_revive_or_transfer_a_reservation(self):
+        with patch("aihub.file_claims.time.time", return_value=1000) as clock:
+            args = (self.task, self.b, "claim", ["slow.py"])
+            claim = self.claims.change(*args, exchange="request")
+            before = self.file.read_bytes()
+            clock.return_value = claim["expires"] - 60
+            for task, member, exchange in ((self.task, self.a, "request"),
+                                           (dict(self.task, created="other"), self.b, "request"),
+                                           (self.task, self.b, "another")):
+                self.claims.renew_work(task, member["id"], exchange)
+                self.assertEqual(self.file.read_bytes(), before)
+            clock.return_value = claim["expires"]
+            self.claims.renew_work(self.task, self.b["id"], "request")
+            self.assertFalse(self.claims.reserved("demo", "slow.py"))
+            self.claims.change(self.task, self.a, "claim", ["slow.py"])
+            reassigned = self.file.read_bytes()
+            clock.return_value += 1500
+            self.claims.renew_work(self.task, self.b["id"], "request")
+            self.assertEqual(self.file.read_bytes(), reassigned)
 
     def test_expiry_renewal_and_member_identity(self):
         with patch("aihub.file_claims.time.time", return_value=1000) as clock:

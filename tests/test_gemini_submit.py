@@ -69,6 +69,16 @@ class GeminiSubmit(unittest.IsolatedAsyncioTestCase):
         self.paste.assert_awaited_once_with("%8", QUESTION)
         self.assertEqual(self.keys(), [("send-keys", "-t", "%8", "Enter")])
 
+    async def test_named_model_with_tasks_shortcut_keeps_verified_composer(self):
+        footer = "Gemini Sample · high · 1 task(s) · /tasks"
+        job = "● [00:01:03] python example.py ... running"
+        before = f"{RULE}\n> \n{RULE}\n{job}\n{RULE}\n? for shortcuts  {footer}"
+        after = before.replace("> ", "> " + HEADER).replace("? for shortcuts", "")
+        self.frames(before, after)
+        self.assertEqual((await self.send(HEADER))["delivery"], "delivered")
+        self.paste.assert_awaited_once_with("%8", HEADER)
+        self.assertEqual(self.keys(), [("send-keys", "-t", "%8", "Enter")])
+
     async def test_approval_phrases_in_the_exact_message_are_not_live_controls(self):
         lines = [HEADER, "Would you like to run this check?", "Translate ‘allow once’ into Chinese."]
         self.frames(after=composer(lines))
@@ -160,3 +170,89 @@ class GeminiSubmit(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await self.send(QUESTION))["delivery"], "unknown")
                 self.paste.assert_awaited_once_with("%8", QUESTION)
                 self.assertEqual(self.keys(), [])
+
+    async def test_named_model_and_partial_render_wait_for_full_text(self):
+        model = "Gemini Example (Extra High) · Agent"
+        filled = FILLED.replace(MODEL, model)
+        partial = filled.replace(RELAY, RELAY[:-8])
+        self.frames(after=filled)
+        self.screen.side_effect = [IDLE, partial, model, filled]
+        with patch("aihub.relay_send.asyncio.sleep"):
+            self.assertTrue((await self.send(QUESTION))["ok"])
+        self.paste.assert_awaited_once()
+        self.assertEqual(self.keys(), [("send-keys", "-t", "%8", "Enter")])
+
+        for screen in (partial, filled.replace(model, "Gemini Example (Extra High) · Confirm execution"),
+                       filled.replace(model, "Gemini Example (Extra High) · Allow once")):
+            self.frames(after=screen)
+            with patch("aihub.relay_send.asyncio.sleep"):
+                self.assertFalse((await self.send(QUESTION))["ok"])
+            self.assertFalse(self.keys())
+
+    async def test_idle_redraw_with_shortcut_hint_requires_complete_echo(self):
+        filled = FILLED.replace(MODEL, "? for shortcuts     " + MODEL)
+        prefix = filled.replace(RELAY, RELAY[:-8])
+        self.frames(after=filled)
+        self.screen.side_effect = [IDLE, prefix, filled.splitlines()[-1], filled]
+        with patch("aihub.relay_send.asyncio.sleep"):
+            self.assertTrue((await self.send(QUESTION))["ok"])
+        self.assertEqual(self.screen.await_count, 4)
+        self.paste.assert_awaited_once_with("%8", QUESTION)
+        self.assertEqual(self.keys(), [("send-keys", "-t", "%8", "Enter")])
+
+        for invalid in (composer(["[Pasted text #1 +4 lines]"]), MODEL + " · Allow once", MODEL + " · 1 queued message",
+                        MODEL + " · esc to cancel", prefix.replace("中文", "改写", 1)):
+            with self.subTest(frame=invalid[-60:]):
+                self.frames(after=filled)
+                self.screen.side_effect = [IDLE, prefix, invalid, filled]
+                with patch("aihub.relay_send.asyncio.sleep"):
+                    self.assertFalse((await self.send(QUESTION))["ok"])
+                self.paste.assert_awaited_once_with("%8", QUESTION)
+                self.assertFalse(self.keys())
+
+    def cropped(self, expanded, *, flags="1 0 0 agy 0", local=""):
+        hidden = composer(["↑ 8 more lines", *FILLED.splitlines()[-5:-2]])
+        self.frames(after=hidden)
+        self.height = "50"
+        self.resizes = []
+        self.options = []
+
+        async def window(cmd, *args):
+            if cmd == "display-message" and "window_id" in args[-1]:
+                mode = "manual" if self.height != "50" else local or "latest"
+                return f"@9 100 200 {self.height} {mode} {flags}"
+            if cmd == "show-options":
+                return local
+            if cmd == "resize-window":
+                self.height = args[-1]
+                self.resizes.append(self.height)
+                return ""
+            if cmd == "set-option":
+                self.options.append(args)
+                return ""
+            return await self.props(cmd, *args)
+
+        self.run.side_effect = window
+        self.screen.side_effect = lambda *_: IDLE if not self.pasted else hidden if self.height == "50" else expanded
+
+    async def test_clipped_draft_requires_full_match_and_restores_window_on_every_exit(self):
+        for expanded, local, ok in ((FILLED, "", True), (FILLED.replace(HEADER, "Changed"), "smallest", False),
+                                    (composer(["↑ 2 more lines", RELAY]), "manual", False),
+                                    (composer(["[Pasted text #1 +4 lines]"]), "", False),
+                                    (FILLED + "\nPress Enter to confirm", "", False)):
+            with self.subTest(local=local, ok=ok):
+                self.cropped(expanded, local=local)
+                with patch("aihub.relay_send.asyncio.sleep"):
+                    self.assertEqual((await self.send(QUESTION))["ok"], ok)
+                self.assertEqual(self.resizes, ["320", "50"])
+                self.assertEqual(self.options, [] if local == "manual" else [
+                    ("-w", "-t", "@9", "window-size", local) if local else ("-wu", "-t", "@9", "window-size")])
+                self.paste.assert_awaited_once()
+                self.assertEqual(self.keys(), [("send-keys", "-t", "%8", "Enter")] if ok else [])
+
+    async def test_clipped_draft_never_resizes_attached_shared_or_unmanaged_windows(self):
+        for flags in ("1 1 0 agy 0", "2 0 0 agy 0", "1 0 1 agy 0", "1 0 0 other 0", "1 0 0 agy 1"):
+            self.cropped(FILLED, flags=flags)
+            self.assertFalse((await self.send(QUESTION))["ok"])
+            self.assertFalse(self.resizes)
+            self.assertFalse(self.keys())

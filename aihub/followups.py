@@ -2,18 +2,28 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import logging
 import re
+import secrets
+import shlex
 import tomllib
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 
 from aiohttp import ClientError
 
-from . import antigravity, tmux, transcripts
+from . import agent_settings, antigravity, side_cards, tmux, transcripts
 from .calls import _unescape
 from .chat_context import strip_task_notes
 from .chat_uploads import MAX_FILE_SIZE, upload_name
+
+
+GEMINI_PASTE_SAMPLES = 14
+GEMINI_DRAFT_WINDOW = 12
+log = logging.getLogger(__name__)
 
 
 class NotReady(ValueError):
@@ -21,7 +31,19 @@ class NotReady(ValueError):
 
 
 class WaitingForPaste(NotReady):
-    """The verified composer still shows its empty pre-paste frame."""
+    """Wait for a fresh composer sample without repeating the paste or submit key."""
+
+
+class GeminiRedraw(WaitingForPaste):
+    """After a partial redraw, require the full draft instead of a collapsed paste badge."""
+
+
+class ClippedGeminiPaste(NotReady):
+    """Gemini scrolled the start of the draft out of view. Never submit this frame."""
+
+
+class _GeminiFinished(NotReady):
+    """The previous request ended while we were pasting manual guidance."""
 
 
 def is_image_name(name):
@@ -122,16 +144,19 @@ def submit_key(agent: str, mode: str) -> str:
 
 
 _PROMPT = re.compile(r"Ask Codex to do anything|Type (?:a |your )?message(?: here)?[.…]*|Ask anything[.…]*", re.I)
-_QUEUED = re.compile(r"\b(?:queued (?:follow[- ]up )?(?:inputs?|messages?)|(?:messages?|inputs?) queued|"
+_QUEUED = re.compile(r"\b(?:(?:\d+ +)?(?:queued (?:follow[- ]up )?(?:inputs?|messages?)|"
+                     r"(?:messages?|inputs?) queued)(?: *\(\d+\))?|"
                      r"queued\s*\(\d+\)|edit queued|queued:\s*\d+)", re.I)
 _BLOCKED = re.compile(r"enter to (?:select|confirm)|esc to (?:dismiss|go back|cancel)|"
                       r"review mode|requires your approval|allow (?:once|always)", re.I)
 _PASTE = re.compile(r"\[Pasted (?:content|text)(?: #\d+)?(?: \+?[\d,]+ (?:lines?|char(?:acter)?s?))?\]", re.I)
 _RULE = re.compile(r"[─━]{3,}|[╰└][─━]{2,}[╯┘]?")
 _STATUS = re.compile(r"(?:← for agents · )?\? for shortcuts\b|GPT-[\w.-]+\s+\S+", re.I)
+_CLAUDE_MODE = re.compile(r"[⏵▶]{1,2}\s+(?:auto mode|accept edits|plan mode|bypass permissions) on"
+                          r"\s+\(shift\+tab to cycle\)", re.I)
 
 
-def _match_paste(body: list[str], pasted: str) -> str:
+def _match_paste(body: list[str], pasted: str, *, rendering=False) -> str:
     """Accept hard wraps between characters, but keep whitespace inside each line significant."""
     if len(body) == 1 and _PASTE.fullmatch(body[0].strip()):
         return "folded"
@@ -144,40 +169,110 @@ def _match_paste(body: list[str], pasted: str) -> str:
             raise NotReady("The terminal did not confirm the complete pasted message.")
         remaining = remaining[len(line):].lstrip()
     if remaining:
+        if rendering and any(line.strip() for line in body):
+            raise GeminiRedraw("Gemini has only rendered the beginning of the paste.")
         raise NotReady("The terminal did not confirm the complete pasted message.")
     return "full"
 
 
-def _agy_field(box: tuple[list[str], str], state: str, cursor: int, pasted: str, expected: str) -> str:
+def _check_agy_status(status: str, state: str, pasted: str, expected: str, *, focused=False) -> None:
+    # With a draft Gemini can display just the model name. This is valid only
+    # after our paste. The composer and conversation still need verification.
+    editing = pasted and expected == "idle" and state == "starting" and (focused or tmux.agy_model_status(status))
+    controls = re.sub("esc to cancel", "", status, flags=re.I) if expected == "busy" else status
+    if state == "attention" or tmux.CONVERSATION_ATTENTION_RE.search(controls) or _BLOCKED.search(controls):
+        raise NotReady("Gemini needs input. Review the prompt in Terminal.")
+    if state != expected and not editing:
+        raise NotReady("Gemini’s turn changed. Check its latest response before sending.")
+
+
+def _agy_field(box: tuple[list[str], str], state: str, cursor: int, pasted: str, expected: str, *, focused=False) -> str:
     """Gemini hides both the empty '>' and the shortcut hint while editing."""
     body, status = box
-    # With a draft Gemini can display just the model name. This is valid only after
-    # our paste, under the same process and conversation, with a complete text match.
-    editing = (pasted and expected == "idle" and state == "starting"
-               and re.search(r"\bGemini(?:\s+|-)\d", status, re.I))
-    controls = re.sub("esc to cancel", "", status, flags=re.I) if expected == "busy" else status
-    if (state != expected and not editing) or tmux.CONVERSATION_ATTENTION_RE.search(controls) or _BLOCKED.search(controls):
-        raise NotReady("Check whether the turn changed or needs approval.")
+    _check_agy_status(status, state, pasted, expected, focused=focused)
     if not pasted:
         first = body[0].strip()
         if cursor > 2 or any(s.strip() for s in body[1:]) or (first and not _PROMPT.fullmatch(first)):
             raise NotReady("Check the unsent draft in the terminal.")
         return "empty"
-    return _match_paste(body, pasted)
+    if re.fullmatch(r"↑ [1-9]\d{0,3} more lines?", body[0].strip()):
+        raise ClippedGeminiPaste("The first lines of the Gemini draft are hidden.")
+    # A partial echo can precede a complete one even with shortcuts or a busy hint.
+    return _match_paste(body, pasted, rendering=True)
+
+
+def _queue_depth(match):
+    """Zero for no indicator, -1 for a label without a counter."""
+    if not match:
+        return 0
+    count = re.search(r"\d+", match[0])
+    return int(count[0]) if count else -1
+
+
+_AGY_SENDING = re.compile(r"⎿\s*Sending to agent(?:…|\.{3})?", re.I)
 
 
 def _gemini_queued(above, status):
-    return _QUEUED.search("\n".join([*above[-12:], status]))
+    # The native footer stays identical across successive sends, including
+    # immediate steering. Count only the queue rows above the real composer.
+    if re.search(r"\bedit queued messages\b", status, re.I):
+        rows = sum(line.lstrip().startswith("▸ ") for line in above[-12:])
+        if rows:
+            return rows
+    return _queue_depth(_QUEUED.search(status) or _QUEUED.search("\n".join(above[-12:])))
+
+
+def _focused_draft(frame, position):
+    """Physical evidence for this send only. Ignore timers and moving output above the prompt."""
+    if not frame or position.y is None:
+        return None
+    above, body, status = frame
+    if (_gemini_queued(above, status) or _AGY_SENDING.search("\n".join([*above[-12:], status]))
+            or re.search(r"\bedit queued messages\b", status, re.I)):
+        return None
+    return position.width, position.x, position.y - len(above), tuple(body)
+
+
+@dataclass
+class _Guidance:
+    """One manual send. A queued item is separate from the editable draft."""
+    depth: int | None = None
+    native_anchor: str = ""
+    recorded: _GeminiTurn | None = None
+    draft: tuple | None = None
+
+    def check(self, depth):
+        if self.depth is None:
+            self.depth = depth
+        elif self.grew(depth):
+            raise NotReady("The terminal queue changed during the paste.")
+
+    def grew(self, depth):
+        return self.depth is not None and (self.depth == 0 and depth != 0 or 0 < self.depth < depth)
 
 
 def _field(screen: str, agent: str, cursor: int, pasted: str, expected: str, *, strict=False,
-           native_busy=False) -> str:
+           native_busy=False, guidance=None, side=False, position=None) -> str:
     """Check the last composer, including its continuation lines, not a previous echoed prompt."""
-    if agent == "agy" and (frame := tmux.agy_frame(screen)):
+    if not side and side_cards.visible(agent, screen):
+        raise NotReady("Close the native side question before sending to the main chat.")
+    if agent == "agy":
+        frame = tmux.agy_frame(screen, position)
+        if not frame:
+            # Never use a prompt above an unverified Gemini panel as a fallback.
+            if tmux._agy_state(screen, native_busy, position) == "attention":
+                raise NotReady("Gemini needs input. Review the prompt in Terminal.")
+            raise NotReady("Could not verify Gemini’s input box. Check Terminal before sending.")
         above, body, status = frame
-        if _gemini_queued(above, status):
+        if side_cards.visible(agent, "\n".join(above)):
+            raise NotReady("Close the native side question before sending to the main chat.")
+        queued = _gemini_queued(above, status)
+        if guidance is not None:
+            guidance.check(queued)
+        elif queued:
             raise NotReady("A message is already queued in the terminal.")
-        return _agy_field((body, status), tmux._agy_state(screen, native_busy), cursor, pasted, expected)
+        return _agy_field((body, status), tmux._agy_state(screen, native_busy, position), cursor, pasted, expected,
+                          focused=position is not None and position.y is not None)
     lines = screen.rstrip().splitlines()
     footer = "\n".join(lines[-12:])
     state = tmux.conversation_terminal_state(agent, screen)
@@ -214,12 +309,18 @@ def _field(screen: str, agent: str, cursor: int, pasted: str, expected: str, *, 
         if line:
             rest.append(line)
     # Never interpret the contents of our own paste as a native queue indicator.
-    if _QUEUED.search("\n".join(lines[:index] + lines[end:])):
+    queued = _queue_depth(_QUEUED.search("\n".join(lines[:index] + lines[end:])))
+    if guidance is not None:
+        guidance.check(queued)
+    elif queued:
         raise NotReady("A message is already queued in the terminal.")
     if extended or strict:
         # No arbitrary scan of scrollback. A visible boundary or model row must
         # identify the bottom of this composer, with no later prompt or controls.
         tail = lines[end:]
+        if (agent == "claude" and len(tail) == 2 and _RULE.fullmatch(tail[0].strip())
+                and _CLAUDE_MODE.fullmatch(tail[1].strip())):
+            tail = tail[:1]
         if ((extended and (not tail or index >= len(lines) - 12)) or len(tail) > 5
                 or any(s.strip() and not (_RULE.fullmatch(s.strip()) or _STATUS.match(s.strip())) for s in tail)
                 or (extended and tmux.CONVERSATION_BUSY_RE.search("\n".join(lines[max(0, index - 3):index])))):
@@ -232,19 +333,41 @@ def _field(screen: str, agent: str, cursor: int, pasted: str, expected: str, *, 
 
 
 def composer_state(screen: str, agent: str, pasted: str, expected: str = "idle", *, cursor: int = 0,
-                   native_busy=False) -> str:
+                   native_busy=False, guidance=None, position=None) -> str:
     """Classify a rendered frame only. Recheck the live pane and process before pressing a key."""
     try:
-        return _field(screen, agent, cursor, pasted, expected, strict=True, native_busy=native_busy)
+        return _field(screen, agent, cursor, pasted, expected, strict=True, native_busy=native_busy,
+                      guidance=guidance, position=position)
     except NotReady:
         try:
-            return _field(screen, agent, cursor, "", expected, strict=True, native_busy=native_busy)
+            return _field(screen, agent, cursor, "", expected, strict=True, native_busy=native_busy,
+                          guidance=guidance, position=position)
         except NotReady:
             return "unknown"
 
 
+def _custom_agy_settings(command: str) -> bool:
+    """Only the exact survey-only preset leaves our Enter/queue assumptions intact."""
+    if "--settings" not in command:
+        return False
+    try:
+        args = shlex.split(command)
+        # tmux may quote the entire shell command in pane_start_command.
+        if len(args) == 1:
+            args = shlex.split(args[0])
+    except ValueError:
+        return True
+    if not args or Path(args[0]).name != "agy":
+        return True
+    if tuple(args[1:3]) == agent_settings.AGY_NO_SURVEY:
+        args = args[3:]
+    if len(args) >= 2 and args[-2] == "--prompt-interactive":
+        args = args[:-2]  # A task may itself mention settings.
+    return any("--settings" in arg for arg in args)
+
+
 async def check_composer(ref: str, agent: str, pasted: str, expected: str, *, require_full: bool = False,
-                         native_busy=False, writer=None, finishing=False) -> str:
+                         native_busy=False, writer=None, finishing=False, guidance=None) -> str:
     # Without bracketed paste, tmux can turn newlines into separate Enter presses. A
     # synchronized window could also deliver keystrokes to a different conversation.
     fields = "#{pane_in_mode} #{cursor_x} #{pane_pid} #{bracket_paste_flag} #{synchronize-panes}"
@@ -254,24 +377,42 @@ async def check_composer(ref: str, agent: str, pasted: str, expected: str, *, re
     mode, cursor, pid, bracket, sync, *command = props.split(maxsplit=5)
     if mode != "0" or not pid.isdigit() or bracket != "1" or sync not in ("0", "off"):
         raise NotReady("Check terminal copy mode, bracketed paste and pane synchronization.")
-    if command and re.search(r"(?:^|\s)--settings(?:=|\s)", command[0]):
+    if command and _custom_agy_settings(command[0]):
         raise NotReady("Check custom Gemini settings before sending.")
-    screen = await tmux.capture(ref, 0)
+    position = tmux.PaneCursor(pid, int(cursor)) if agent == "agy" else None
+    try:
+        screen = await tmux.capture(ref, 0, position) if position else await tmux.capture(ref, 0)
+    except tmux.TerminalCheckError as exc:
+        raise NotReady(str(exc)) from exc
+    x = position.x if position else int(cursor)
+    if (agent == "agy" and pasted and len((status := screen.strip()).splitlines()) == 1
+            and tmux.agy_model_status(status) and not _gemini_queued([], status)):
+        # A redraw can temporarily leave only the status row. This never
+        # authorizes a key, and live prompts or a changed turn still stop us.
+        _check_agy_status(status, tmux._agy_state(screen, native_busy), pasted, expected)
+        raise GeminiRedraw("Gemini is redrawing the input box.")
     if writer:
         row = next((line for line in reversed(screen.splitlines()[-12:])
                     if line.lstrip(" \t│").startswith(tmux.CONVERSATION_PROMPTS["codex"])), "")
         if not row or not _visible_turn(writer.reader, screen.rpartition(row)[0]):
             raise NotReady("Could not match the active Codex turn on screen.")
     try:
-        state = _field(screen, agent, int(cursor), pasted, expected, strict=require_full, native_busy=native_busy)
+        state = _field(screen, agent, x, pasted, expected, strict=require_full,
+                       native_busy=native_busy, guidance=guidance, position=position)
+    except GeminiRedraw:
+        raise
     except NotReady as exc:
         if pasted and composer_state(screen, agent, pasted, expected,
-                                     cursor=int(cursor), native_busy=native_busy) == "empty":
+                                     cursor=x, native_busy=native_busy, guidance=guidance, position=position) == "empty":
             raise WaitingForPaste("The terminal has not displayed the paste yet.") from exc
         raise
+    if agent == "claude" and expected == "busy" and state == "folded":
+        count = tmux.claude_folded_busy(screen)
+        if count is not None and count != pasted.count("\n"):
+            raise NotReady("The folded Claude paste does not match the message.")
     if finishing or (agent == "agy" and expected == "busy" and state == "folded"):
-        box = tmux.agy_composer(screen)
-        if (not box or not re.search(r"\bGemini(?:\s+|-)\d", box[1], re.I)
+        box = tmux.agy_composer(screen, position)
+        if (not box or (not (position and position.y is not None) and not tmux.agy_model_status(box[1]))
                 or tmux.CONVERSATION_ATTENTION_RE.search(box[1])):
             raise NotReady("Gemini did not show its normal input.")
         if state == "folded":
@@ -280,6 +421,8 @@ async def check_composer(ref: str, agent: str, pasted: str, expected: str, *, re
                 raise NotReady("The Gemini paste length does not match.")
     if require_full and state != "full":
         raise NotReady("The complete pasted message is not visible.")
+    if agent == "agy" and guidance and state == "full" and guidance.depth == 0:
+        guidance.draft = _focused_draft(tmux.agy_frame(screen, position), position)
     return pid
 
 
@@ -321,9 +464,10 @@ def _gemini_users(pane, meta, session):
     return users
 
 
-async def _gemini_turn(pane, meta, session, pasted, prior):
+async def _gemini_turn(pane, meta, session, pasted, prior, *, require_full=False, guidance=None):
     users = _gemini_users(pane, meta, session)
-    pid = await check_composer(pane["pane"], "agy", pasted, "busy", native_busy=pane.get("native_busy", False))
+    pid = await check_composer(pane["pane"], "agy", pasted, "busy", require_full=require_full,
+                               native_busy=pane.get("native_busy", False), guidance=guidance)
     turn = _GeminiTurn(pid, users[-1])
     if prior and prior != turn:
         raise NotReady("The active Gemini request changed.")
@@ -332,50 +476,146 @@ async def _gemini_turn(pane, meta, session, pasted, prior):
     return pane["pane"], turn
 
 
-async def _gemini_receipt(node, meta, session, turn, text):
-    """Read only after one key. A successful send-keys is not a provider receipt."""
+async def _gemini_delivery_state(node, meta, session, turn, text, guidance):
+    """A late matching receipt wins over draft recovery. Ignore earlier duplicates and model echoes."""
+    pane = await node._conversation_pane(meta)
+    users = _gemini_users(pane, meta, session)
+    props = await tmux.run("display-message", "-p", "-t", pane["pane"], "#{pane_pid} #{cursor_x} #{pane_in_mode}")
+    pid, cursor, copy_mode = props.split()
+    if pid != turn.pid or copy_mode != "0":
+        raise NotReady("Gemini's terminal process or input mode changed.")
+    if users[-1] == turn.request:
+        return pane, tmux.PaneCursor(pid, int(cursor))
+    for old, new in zip(users, users[1:]):
+        if old == turn.request:
+            actual = new[2].replace("\r\n", "\n").strip()
+            if text.strip() in (actual, _unescape(actual)):
+                guidance.recorded = _GeminiTurn(pid, new)
+                return pane, None
+            break
+    raise NotReady("The active Gemini request changed.")
+
+
+async def _gemini_receipt(node, meta, session, turn, text, *, guidance, watch_draft=False):
+    """Observe after one key. Only a continuously visible original draft can qualify for repair."""
     previous = None
+    stuck = watch_draft and guidance.draft is not None
     for attempt in range(6):
         await asyncio.sleep(.12 if attempt < 2 else .22)
-        pane = await node._conversation_pane(meta)
-        users = _gemini_users(pane, meta, session)
-        ref = pane["pane"]
-        props = await tmux.run("display-message", "-p", "-t", ref, "#{pane_pid} #{cursor_x} #{pane_in_mode}")
-        pid, cursor, copy_mode = props.split()
-        if pid != turn.pid or copy_mode != "0":
-            break
-        if users[-1] != turn.request:
-            # Never match an earlier duplicate, an assistant echo or another user's input.
-            for old, new in zip(users, users[1:]):
-                if old == turn.request:
-                    actual = new[2].replace("\r\n", "\n").strip()
-                    if text.strip() in (actual, _unescape(actual)):
-                        return "recorded"
-                    break
-            break
-        screen = await tmux.capture(ref, 0)
-        frame = tmux.agy_frame(screen)
+        pane, position = await _gemini_delivery_state(node, meta, session, turn, text, guidance)
+        if position is None:
+            return "recorded"
+        try:
+            screen = await tmux.capture(pane["pane"], 0, position)
+        except tmux.TerminalCheckError:
+            stuck = False
+            previous = None
+            continue
+        frame = tmux.agy_frame(screen, position)
+        if stuck and (pane.get("native_side") or side_cards.visible("agy", screen)
+                      or _focused_draft(frame, position) != guidance.draft):
+            stuck = False
         if not frame:
             previous = None
             continue
         above, body, status = frame
         busy = pane.get("native_busy", False)
-        state = tmux._agy_state(screen, busy)
+        state = tmux._agy_state(screen, busy, position)
+        if state == "attention" or pane.get("conversation_state") == "attention":
+            stuck = False
         if state not in ("busy", "idle"):
             previous = None
             continue
         try:
-            _agy_field((body, status), state, int(cursor), "", state)
+            _agy_field((body, status), state, position.x, "", state)
         except NotReady:
             previous = None
             continue
-        # No pending input was allowed before this send. A new native queue label
-        # can mean Gemini fell back to queueing a steer request.
-        observed = "queued" if _gemini_queued(above, status) else "accepted"
+        # An unchanged badge belongs to the previous send. Two empty frames
+        # confirm only that the new draft cleared, not that it was queued.
+        sending = above and _AGY_SENDING.fullmatch(above[-1].strip())
+        observed = "queued" if not sending and guidance.grew(_gemini_queued(above, status)) else "accepted"
         if previous == observed:
             return observed
         previous = observed
+    if stuck:
+        return "draft"
     raise NotReady("Gemini did not confirm the input.")
+
+
+async def _gemini_draft_key(node, meta, session, turn, text, mode, key, draft, deadline):
+    """Recheck the same user request, process and entire draft before one bounded repair.
+
+    Gemini can finish mid-paste. Alt+M only steers an active turn. Once idle,
+    the same user's pending text needs Enter. Never paste a second copy.
+    """
+    previous = None
+    for attempt in range(2):
+        if attempt:
+            await asyncio.sleep(.25)
+        if key != await asyncio.to_thread(submit_key, "agy", mode):
+            raise NotReady("The CLI settings changed.")
+        pane = await node._conversation_pane(meta)
+        if (_gemini_users(pane, meta, session)[-1] != turn.request or pane.get("native_side")
+                or pane.get("pin_only")):
+            raise NotReady("The active Gemini request changed.")
+        state = pane.get("conversation_state")
+        if state in ("idle", "starting") and not pane.get("native_busy"):
+            state = "idle"
+        elif state != "busy" or draft is None:
+            raise NotReady("Gemini is no longer in the expected state.")
+        check = _Guidance()
+        pid = await check_composer(pane["pane"], "agy", text, state, require_full=True, finishing=True,
+                                   native_busy=pane.get("native_busy", False), guidance=check)
+        if (pid != turn.pid or not check.draft or (draft is not None and check.draft != draft)
+                or (previous and previous != (state, check.draft))
+                or _gemini_users(pane, meta, session)[-1] != turn.request):
+            raise NotReady("Gemini's draft or conversation changed.")
+        previous = state, check.draft
+    if asyncio.get_running_loop().time() >= deadline:
+        raise NotReady("The draft verification timed out.")
+    return key if state == "busy" else "Enter"
+
+
+def _track_side_send(node, scope, conversation, turn, text):
+    """A short-lived read-only receipt. No draft, transcript or replay operation."""
+    records = vars(node).setdefault("_side_receipts", {})
+    if len(records) >= 128:
+        records.pop(next(iter(records)))
+    key = secrets.token_hex(16)
+    records[key] = (scope, conversation, turn.pid, _guidance_key(conversation, turn),
+                    hashlib.sha256(text.strip().encode()).digest())
+    asyncio.get_running_loop().call_later(90, records.pop, key, None)
+    return key
+
+
+async def side_receipt(node, session, binding, scope, key):
+    """Look only at the first new native user entry after the original request."""
+    expired = {"delivery": "expired"}
+    record = getattr(node, "_side_receipts", {}).get(key)
+    if not record or not scope or record[0] != scope or scope[0] != session or (binding and binding != record[1]):
+        return expired
+    _, conversation, pid, anchor, expected = record
+    try:
+        meta = await asyncio.to_thread(transcripts.resolve_conversation, conversation)
+        pane = await node._conversation_pane(meta)
+        users = _gemini_users(pane, meta, session)
+        current = await tmux.run("display-message", "-p", "-t", pane["pane"], "#{pane_pid}")
+        if current.strip() != pid:
+            return expired
+    except (ValueError, OSError, KeyError, RuntimeError):
+        return expired
+    for i in range(len(users) - 1, -1, -1):
+        user = users[i]
+        if _guidance_key(conversation, _GeminiTurn(pid, user)) != anchor:
+            continue
+        if i + 1 == len(users):
+            return {"delivery": "pending"}
+        text = users[i + 1][2].replace("\r\n", "\n").strip()
+        if any(hashlib.sha256(value.encode()).digest() == expected for value in (text, _unescape(text))):
+            return {"delivery": "recorded"}
+        break
+    return expired
 
 
 @dataclass(frozen=True)
@@ -384,7 +624,7 @@ class _ClaudeTurn:
     prompt: tuple
 
 
-async def _claude_turn(pane, meta, pasted, prior):
+async def _claude_turn(pane, meta, pasted, prior, *, guidance=None):
     if (pane.get("agent") != "claude" or pane.get("transcript") != meta["path"]
             or pane.get("conversation", meta["conversation"]) != meta["conversation"]):
         raise NotReady("Claude is no longer in the selected conversation.")
@@ -393,7 +633,7 @@ async def _claude_turn(pane, meta, pasted, prior):
     last = next((m for m in reversed(messages) if m["role"] == "user"), None)
     if not last:
         raise NotReady("Could not verify the current Claude request.")
-    pid = await check_composer(pane["pane"], "claude", pasted, "busy")
+    pid = await check_composer(pane["pane"], "claude", pasted, "busy", guidance=guidance)
     turn = _ClaudeTurn(pid, (last.get("ts"), last["text"]))
     if prior and prior != turn:
         raise NotReady("The Claude request changed. Check the terminal draft.")
@@ -465,17 +705,55 @@ async def check_busy_turn(pane, meta, session, pasted, prior):
 _Turn = _ServerTurn | _ClaudeTurn | _GeminiTurn | None
 
 
+def _guidance_key(conversation, turn):
+    # Includes the tty process and native request position, without retaining chat text.
+    return hashlib.sha256(repr((conversation, turn)).encode()).digest()
+
+
+def _remember_guidance(node, session, conversation, turn, guidance, text):
+    if not isinstance(turn, (_GeminiTurn, _ClaudeTurn)):
+        return
+    recent = vars(node).setdefault("_last_guidance", {})
+    recent.pop(session, None)
+    if len(recent) >= 128:
+        recent.pop(next(iter(recent)))
+    match = guidance.native_anchor and re.match(r"^\[AIHub guidance [a-f0-9]{20}\]", text)
+    marker = match[0] if match else ""
+    recent[session] = (_guidance_key(conversation, guidance.recorded or turn), marker,
+                       marker if guidance.recorded else guidance.native_anchor)
+
+
 async def _ready(node, meta: dict, session: str, anchor: str, pasted: str = "",
-                 prior: _Turn = None) -> tuple[str, _Turn]:
+                 prior: _Turn = None, *, require_full=False, guidance=None) -> tuple[str, _Turn]:
     pane = await node._conversation_pane(meta)
+    if (isinstance(prior, _GeminiTurn) and pasted and pane and not pane.get("native_busy")
+            and pane.get("conversation_state") in ("idle", "starting")):
+        raise _GeminiFinished("Gemini finished during the paste.")
     turn = await check_busy_turn(pane, meta, session, pasted, prior)
+    if meta["agent"] in ("claude", "agy"):
+        if meta["agent"] == "claude":
+            ref, turn = await _claude_turn(pane, meta, pasted, prior, guidance=guidance)
+        else:
+            ref, turn = await _gemini_turn(pane, meta, session, pasted, prior,
+                                           require_full=require_full, guidance=guidance)
+        # A bare queue heading is ambiguous unless we just sent guidance to
+        # this exact request. A numbered native queue can survive a UI reload.
+        if guidance and guidance.depth:
+            key, marker, native = vars(node).get("_last_guidance", {}).get(session, (None, "", ""))
+            same = key == _guidance_key(meta["conversation"], turn)
+            if guidance.depth < 0 and not same:
+                raise NotReady("Check the unrecognized message queue in Terminal.")
+            # The runner has advanced its marker, but a queued message may
+            # not appear in the native transcript until the CLI consumes it.
+            if same and marker and anchor == marker:
+                anchor = native
+        if guidance:
+            guidance.native_anchor = anchor
     # tmux.read and transcript_for share an incremental parser on this event loop.
     if anchor and not _has_anchor(pane, anchor):
         raise NotReady("Cannot confirm the active run in this conversation yet.")
-    if meta["agent"] == "claude":
-        return await _claude_turn(pane, meta, pasted, prior)
-    if meta["agent"] == "agy":
-        return await _gemini_turn(pane, meta, session, pasted, prior)
+    if meta["agent"] in ("claude", "agy"):
+        return ref, turn
     ref, agent = pane["pane"], meta["agent"]
     props = await tmux.run("display-message", "-p", "-t", ref, "#{pane_in_mode} #{cursor_x} #{pane_start_command}")
     copy_mode, cursor, _ = props.strip().split(" ", 2)
@@ -483,6 +761,8 @@ async def _ready(node, meta: dict, session: str, anchor: str, pasted: str = "",
         raise NotReady("Review the terminal mode or CLI overrides before sending.")
     screen = await tmux.capture(ref, 0)
     footer = "\n".join(screen.splitlines()[-12:])
+    if side_cards.visible(agent, screen):
+        raise NotReady("Leave the native side chat before steering the main chat.")
     state = tmux.conversation_terminal_state(agent, screen)
     if (state != "busy" or tmux.CONVERSATION_ATTENTION_RE.search(footer)
             or re.search(r"(?i)\b(?:enter to (?:confirm|select)|esc to (?:dismiss|go back)|review mode)\b", footer)):
@@ -506,9 +786,39 @@ async def _ready(node, meta: dict, session: str, anchor: str, pasted: str = "",
     return ref, turn
 
 
+@asynccontextmanager
+async def expand_gemini(ref, pid):
+    """Reveal a scrolled draft only in a detached, single-pane AIHub window."""
+    fields = ("#{window_id} #{pane_pid} #{pane_width} #{pane_height} #{window-size} "
+              "#{window_panes} #{session_attached} #{window_linked} #{@aihub_agent} #{pane_in_mode}")
+    props = (await tmux.run("display-message", "-p", "-t", ref, fields)).split()
+    if (len(props) != 10 or not re.fullmatch(r"@\d+", props[0]) or props[1] != pid
+            or props[4] not in ("latest", "largest", "smallest", "manual")
+            or props[5:] != ["1", "0", "0", "agy", "0"] or not 0 < int(props[3]) < 320):
+        raise NotReady("Cannot expand this Gemini terminal safely.")
+    window, _, width, height, mode = props[:5]
+    # resize-window switches window-size to manual. Restore both the height
+    # and the previous policy (including an inherited option) on every exit.
+    local = (await tmux.run("show-options", "-w", "-v", "-t", window, "window-size")).strip()
+    if local and local != mode:
+        raise NotReady("The window sizing policy changed.")
+    try:
+        await tmux.run("resize-window", "-t", window, "-y", "320")
+        yield
+    finally:
+        current = (await tmux.run("display-message", "-p", "-t", ref, fields)).split()
+        if current[:5] == [window, pid, width, "320", "manual"]:
+            await tmux.run("resize-window", "-t", window, "-y", height)
+            if not local:
+                await tmux.run("set-option", "-wu", "-t", window, "window-size")
+            elif mode != "manual":
+                await tmux.run("set-option", "-w", "-t", window, "window-size", mode)
+
+
 async def deliver(node, session: str, conversation: str, text: str, mode: str, anchor: str = "",
-                  *, files: list[dict] | None = None) -> dict:
+                  *, files: list[dict] | None = None, side_scope: list[str] | None = None) -> dict:
     pasted = False
+    attached_steer = mode == "steer" and bool(files)
     try:
         if ((not files and not text.strip()) or text.lstrip().startswith(("/", "!"))
                 or re.search(r"[\x00-\x08\x0b-\x1f\x7f]", text)):
@@ -539,28 +849,88 @@ async def deliver(node, session: str, conversation: str, text: str, mode: str, a
                 except (ClientError, OSError, ValueError) as exc:
                     raise NotReady("The image upload is unavailable. Attach the image again.") from exc
             text = attachment_message(text, await asyncio.to_thread(checked_paths, files, paths))
-        ref, turn = await _ready(node, meta, session, anchor)
+        guidance = _Guidance()
+        ref, turn = await _ready(node, meta, session, anchor, guidance=guidance)
+        can_repair = agent == "agy" and not anchor and not side_scope and guidance.depth == 0
+        deadline = asyncio.get_running_loop().time() + GEMINI_DRAFT_WINDOW
         pasted = True
+        stage = "paste"
         await tmux.paste(ref, text)
-        # A slow render may leave the empty pre-paste frame on screen. Only wait
-        # for that frame. Never paste again, change modes, or repeat the submit key.
-        for attempt in range(5):
-            if key != await asyncio.to_thread(submit_key, agent, mode):
-                raise NotReady("The CLI settings changed.")
-            try:
-                await _ready(node, meta, session, anchor, text, turn)
-                break
-            except WaitingForPaste:
-                if agent != "agy" or attempt == 4:
-                    raise
+        stage = "verify-draft"
+        # Recheck the same turn during a slow redraw. Never paste again.
+        async with AsyncExitStack() as stack:
+            expanded = require_full = False
+            attempts = GEMINI_PASTE_SAMPLES if agent == "agy" else 1
+            for attempt in range(attempts):
+                if key != await asyncio.to_thread(submit_key, agent, mode):
+                    raise NotReady("The CLI settings changed.")
+                try:
+                    await _ready(node, meta, session, anchor, text, turn, require_full=require_full,
+                                 guidance=guidance)
+                    break
+                except _GeminiFinished:
+                    if not can_repair or expanded:
+                        raise
+                    stage = "verify-finished-turn"
+                    key = await _gemini_draft_key(node, meta, session, turn, text, mode, key, None, deadline)
+                    can_repair = False
+                    break
+                except ClippedGeminiPaste:
+                    if not isinstance(turn, _GeminiTurn):
+                        raise
+                    if not expanded:
+                        await stack.enter_async_context(expand_gemini(ref, turn.pid))
+                        expanded = require_full = True
+                except WaitingForPaste as exc:
+                    require_full |= isinstance(exc, GeminiRedraw)
+                if attempt == attempts - 1:
+                    raise NotReady("The terminal did not confirm the pasted text in time.")
                 await asyncio.sleep(.12)
-        await tmux.run("send-keys", "-t", ref, key)
+            stage = "submit"
+            await tmux.run("send-keys", "-t", ref, key)
+        result = {"ok": True, "followup": mode}
         if agent == "agy":
-            delivery = await _gemini_receipt(node, meta, session, turn, text)
-            return {"ok": True, "followup": mode, "delivery": delivery}
-        return {"ok": True, "followup": mode}
+            try:
+                stage = "receipt"
+                delivery = await _gemini_receipt(node, meta, session, turn, text, guidance=guidance,
+                                                 watch_draft=can_repair and not expanded)
+                if delivery == "draft":
+                    stage = "verify-stuck-draft"
+                    try:
+                        repair = await _gemini_draft_key(node, meta, session, turn, text, mode, key,
+                                                         guidance.draft, deadline)
+                    except NotReady:
+                        await _gemini_delivery_state(node, meta, session, turn, text, guidance)
+                        if not guidance.recorded:
+                            raise
+                        delivery = "recorded"
+                    else:
+                        stage = "repair"
+                        await tmux.run("send-keys", "-t", ref, repair)
+                        stage = "repair-receipt"
+                        delivery = await _gemini_receipt(node, meta, session, turn, text, guidance=guidance)
+                        log.warning("Gemini recovered a stuck guidance draft (%s)", delivery)
+                result["delivery"] = delivery
+            except NotReady:
+                if not side_scope:
+                    raise
+                result = {"ok": False, "delivery": "unknown"}
+            if side_scope and result["delivery"] != "recorded":
+                result["receipt"] = _track_side_send(node, side_scope, conversation, turn, text)
+                if not result["ok"]:
+                    vars(node).get("_last_guidance", {}).pop(session, None)
+                    return result
+        _remember_guidance(node, session, conversation, turn, guidance, text)
+        if attached_steer:
+            # Only the node sees the resolved local paths in the submitted prompt.
+            result["steer_digest"] = hashlib.sha256(_unescape(text).replace("\r\n", "\n").strip().encode()).hexdigest()
+        return result
     except (ValueError, OSError, KeyError, RuntimeError) as exc:
         if pasted:
+            if agent == "agy":
+                # Never log the prompt, attachment path, terminal or exception text.
+                log.warning("Gemini guidance unconfirmed at %s (%s)", stage, type(exc).__name__)
+            vars(node).get("_last_guidance", {}).pop(session, None)
             return {"ok": False, "delivery": "unknown", "error": "Check the terminal before retrying."}
         message = str(exc) if isinstance(exc, NotReady) else "Could not verify the CLI settings or live conversation."
         return {"ok": False, "delivery": "not_attempted", "error": message}

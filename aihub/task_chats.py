@@ -22,7 +22,7 @@ import uuid
 
 from aiohttp.web import HTTPBadGateway, HTTPException
 
-from . import codex_models, followups, task_status
+from . import codex_models, followups, task_rules, task_status
 from .calls import _submit_not_attempted
 from .chat_context import shared_screen, strip_task_notes, without_memory
 from .runner import _run_error_detail
@@ -38,6 +38,10 @@ _ROLE = re.compile(r"[A-Za-z0-9_\-\u3400-\u4dbf\u4e00-\u9fff]{0,32}")
 
 class TaskChatConflict(ValueError):
     """The chat can't be used right now (changed, offline, busy); nothing was sent."""
+
+
+class TaskChatUnavailable(TaskChatConflict):
+    """A live read is temporarily unavailable. This never authorizes a write."""
 
 
 def _binding(session: dict) -> str:
@@ -101,10 +105,15 @@ def _roles(task, participant, role):
     return roles
 
 
-def _named(member):
+def prompt_handle(handle, agent):
+    """Gemini treats @ in pasted metadata as a workspace file completion."""
+    return handle.removeprefix("@") if agent == "agy" else handle
+
+
+def _named(member, agent=None):
     """Display only. Addresses and ownership checks always use the unmodified handle."""
     role = member.get("role")
-    return member["handle"] + (f" ({role})" if role else "")
+    return prompt_handle(member["handle"], agent) + (f" ({role})" if role else "")
 
 
 def _private_prompt(text, role):
@@ -114,9 +123,10 @@ def _private_prompt(text, role):
 
 def context_note(task: dict, member: dict, others: list[dict], *, history=False, search=False) -> str:
     """Keep two lines so clients and history search can strip the whole note."""
-    names = ", ".join(_named(o) for o in others) or "none yet"
+    agent = member.get("agent")
+    names = ", ".join(_named(o, agent) for o in others) or "none yet"
     arguments = json.dumps({"id": task["id"]}, separators=(",", ":"))
-    note = (f"[AIHub task context: {task['id']}] You are {_named(member)}; other agents on this task: {names}.\n"
+    note = (f"[AIHub task context: {task['id']}] You are {_named(member, agent)}; other agents on this task: {names}.\n"
             f"Optional MCP context {arguments} via task_brief, read_member, search_task_replies.")
     if history:
         note += " Read-only references via list_linked_chats, read_linked_chat."
@@ -160,13 +170,41 @@ class TaskChats:
                 if isinstance(row, dict) and all(isinstance(row.get(k), str) and row[k] for k in FIELDS)]
 
     def annotate_sessions(self, sessions: list[dict]) -> None:
-        """Expose task IDs to the web picker only for a matching pane and conversation."""
+        """Expose stored member identities only for a matching pane and conversation."""
         index = {(s["node"], s["id"], _binding(s)): s for s in sessions if s.get("id") and s.get("node")}
         for task in self.hub.tasks.all():
-            for row in self._stored(task):
+            rows = self._stored(task)
+            if not any((row["node"], row["session"], row["binding"]) in index for row in rows):
+                continue
+            # All members influence the handles, but an implicit assignee alone is not a stored link.
+            assignee = self._assignee(task, sessions)
+            for row, identity in self._roster(task, rows, assignee):
+                if row is assignee:
+                    continue
                 session = index.get((row["node"], row["session"], row["binding"]))
                 if session is not None and task["id"] not in session.setdefault("task_ids", []):
                     session["task_ids"].append(task["id"])
+                    session.setdefault("task_identities", {})[task["id"]] = {
+                        k: identity[k] for k in ("handle", "role", "label", "lead")}
+
+    @staticmethod
+    def _identity(task: dict, row: dict) -> dict:
+        custom = (task.get("task_chat_labels") or {}).get(row["id"])
+        custom = custom if isinstance(custom, str) else ""
+        label = custom or row["label"]
+        return dict(label=label, custom_label=custom, handle=handle(label),
+                    role=_role(task, row["id"]), lead=row.get("lead") is True)
+
+    def _roster(self, task: dict, rows: list[dict], assignee: dict | None) -> list[tuple[dict, dict]]:
+        """Use the same names and ordering for task participants and the session picker."""
+        if assignee and not any(_same_chat(row, assignee) for row in rows):
+            rows = [assignee, *rows]
+        roster = [(row, self._identity(task, row)) for row in rows]
+        # Preserve the existing order-dependent routing names, including offline members.
+        for row, identity in roster:
+            if sum(other["handle"] == identity["handle"] for _, other in roster) > 1:
+                identity["handle"] += "-" + re.sub(r"[^\w-]+", "-", row["node"].lower())
+        return roster
 
     @staticmethod
     def _assignee(task: dict, sessions: list[dict]) -> dict | None:
@@ -193,9 +231,10 @@ class TaskChats:
             return context_note(task, me, others, history=bool(links), search=search)
 
         # The first two lines are stripped as a unit from the transcript and search index.
-        lead = bool(me.get("lead") and self.hub.collaboration and others)
-        names = " ".join(_named(m) for m in others)
-        title = ("主控 " if lead else "") + _named(me) + (" | " + names if names else "")
+        lead = me.get("lead") is True and bool(self.hub.collaboration) and not me.get("isolation_id")
+        agent = me.get("agent")
+        names = " ".join(_named(m, agent) for m in others)
+        title = ("主控 " if lead else "") + _named(me, agent) + (" | " + names if names else "")
         note = f"[AIHub task context: {task['id']}] {title}\n"
         if not update:
             return note + "等待用户消息。"
@@ -207,12 +246,13 @@ class TaskChats:
                 if not self.hub.collaboration:
                     return note + "更新进度。规则见 get_task。" + address
                 # Running clients may still have the old MCP tool descriptions.
-                role = "核实汇总，" if lead else ""
-                return note + f"派活简述目标和限制。{role}更新进度。见 get_task。" + address
+                cue = task_rules.LEAD_CUE + "续派优先原成员。核实汇总，" if lead else "派活简述目标和限制。"
+                return note + f"{cue}更新进度。见 get_task。" + address
         return note + "更新进度。规则见 get_task。"
 
     def _notes(self, task, me, others, info, agent, *, update=True):
         shared = sharing(task)
+        me = dict(me, agent=agent)
         text = "\n\n" + self.context_note(task, me, others, update=update) if shared else ""
         if not update:
             return text
@@ -243,7 +283,7 @@ class TaskChats:
     def _connection(self, node: str):
         conn = self.hub.nodes.get(node)
         if conn is None or conn.ws.closed:
-            raise TaskChatConflict("The participant's machine is offline.")
+            raise TaskChatUnavailable("The participant's machine is offline.")
         return conn
 
     async def _live(self, row: dict, *, sessions=None, follow_cli: bool = False,
@@ -264,10 +304,12 @@ class TaskChats:
         try:
             target = await self.hub.resolve_conversation(row["node"], row["binding"])
         except (ValueError, OSError, HTTPException) as error:
-            raise TaskChatConflict("The named CLI chat could not be verified.") from error
+            raise TaskChatUnavailable("The named CLI chat could not be verified.") from error
         if resolved is not None:
             resolved.update(target)  # the roster also needs availability when the old pane is gone
         if target["session"] != row["session"] and not (follow_cli and target["running"]):
+            if not target["running"] and not target["session"]:
+                raise TaskChatUnavailable("The named CLI chat is not running or could not be verified.")
             raise TaskChatConflict("The named CLI chat moved or closed. Add its verified pane again.")
         state = target["state"] if target["ready"] or target["state"] != "idle" else "unavailable"
         return conn, state, target["session"]
@@ -322,7 +364,8 @@ class TaskChats:
         return dict(snapshot, followups=modes, followup_chat=binding if modes else "")
 
     async def followup(self, tid: str, participant: str | None, node: str, session: str, text: str,
-                       mode: str, expected_chat: str = "", *, files: list[dict] | None = None) -> dict:
+                       mode: str, expected_chat: str = "", *, files: list[dict] | None = None,
+                       from_side: bool = False) -> dict:
         if mode not in ("steer", "queue") or not isinstance(text, str) or not (text.strip() or files):
             raise TaskChatConflict("Choose a delivery mode and enter a message or attach a file.")
         text = text.strip().replace("\r\n", "\n")
@@ -330,7 +373,8 @@ class TaskChats:
             raise TaskChatConflict("Guidance cannot contain terminal commands or control characters.")
         if participant is not None:
             row = await self._member(tid, participant)
-            if (row["node"], row["session"]) != (node, session):
+            if ((row["node"], row["session"]) != (node, session)
+                    or expected_chat and expected_chat != row["binding"]):
                 raise TaskChatConflict("This agent's chat changed. Refresh the task.")
             binding = row["binding"]
             isolation = self._isolation_for(row, tid)
@@ -341,6 +385,8 @@ class TaskChats:
                 raise TaskChatConflict("The assigned conversation changed.")
         conn = self._connection(node)
         isolated = isolation and isolation.identify(node, session)
+        if from_side and (isolated or participant is not None and row.get("isolation_id")):
+            raise TaskChatConflict("Side questions are unavailable in isolated chats.")
         if files:
             images_only = all("original_id" not in item and followups.is_image_name(item["rel"]) for item in files)
             if isolated and not images_only:
@@ -369,17 +415,22 @@ class TaskChats:
         elif files and isolation and node == "mac" and any(
                 s.get("binding") == binding for s in isolation.sessions.values()):
             raise TaskChatConflict("The isolated terminal changed. Refresh the chat.")
+        elif participant is not None and not run and row.get("lead") is True and self._can_lead(
+                self.hub.tasks.get(tid), row):
+            outgoing = (text + "\n" if text else "") + task_rules.lead_guidance(tid)
         if run:
             marker = f"[AIHub guidance {secrets.token_hex(10)}]"
             outgoing = (f"{marker} Continue the same task {tid}. Keep the original acceptance criteria "
                         f"and final AIHUB-RESULT format.\n\n{outgoing}")
             run.guiding = True
+        gemini = binding.startswith("agy:")
         self._sending[target] = tid
         try:
             try:
                 result = await conn.call("followup", timeout=30, session=session, conversation=binding,
                                          text=outgoing, mode=mode,
                                          anchor=(run.guidance or self.hub.calls._marker(run.id)) if run else "",
+                                         **({"side_scope": [session, tid, participant or ""]} if from_side and gemini else {}),
                                          **({"files": files} if files else {}))
             except (OSError, HTTPException, TimeoutError, RuntimeError):
                 result = None
@@ -387,16 +438,24 @@ class TaskChats:
                 raise TaskChatConflict(result.get("error") or "The terminal is no longer ready.")
             if run:
                 run.guidance = marker  # even an uncertain send invalidates pre-guidance results
-            gemini = binding.startswith("agy:")
+            watch = {}
+            if (from_side and gemini and isinstance(result, dict)
+                    and result.get("delivery") in ("unknown", "queued", "accepted")
+                    and re.fullmatch("[a-f0-9]{32}", str(result.get("receipt", "")))):
+                watch["receipt"] = result["receipt"]
             if (not isinstance(result, dict) or result.get("ok") is not True
                     or gemini and (result.get("followup") != mode
                                    or result.get("delivery") not in ("accepted", "queued", "recorded"))):
-                return {"ok": False, "delivery": "unknown",
+                return {"ok": False, "delivery": "unknown", **watch,
                         "error": "Delivery unconfirmed. Check the terminal and its draft before retrying."}
+            if (tid and participant is not None and mode == "steer" and not run and not isolated
+                    and getattr(self.hub, "collaboration", None)):
+                attachment_digest = result.get("steer_digest", "") if files else None
+                self.hub.collaboration.record_steer(tid, row, outgoing, attachment_digest=attachment_digest)
             if tid and self.hub.linked_chats:
-                self.hub.linked_chats.user_request(tid, text)
+                self.hub.linked_chats.user_request(tid, "" if from_side else text)
             receipt = {"delivery": result["delivery"]} if gemini else {}
-            return {"ok": True, "followup": mode, **receipt}
+            return {"ok": True, "followup": mode, **receipt, **watch}
         finally:
             if run:
                 run.guiding = False
@@ -412,10 +471,9 @@ class TaskChats:
         groups = await asyncio.gather(*(self.hub.list_sessions(n) for n in nodes if n in self.hub.nodes))
         sessions = [s for group in groups for s in group]
         assignee = self._assignee(task, sessions)
-        if assignee and not any(_same_chat(row, assignee) for row in rows):
-            rows.insert(0, assignee)
+        roster = self._roster(task, rows, assignee)
 
-        async def describe(row):
+        async def describe(row, identity):
             live = {}
             resolved = {}
             reload_needed = False
@@ -429,11 +487,23 @@ class TaskChats:
                          else "starting" if time.time() - row.get("started", 0) < STARTING_SECONDS else "changed")
             if state == "idle" and self._busy(row):
                 state = "reserved"
-            public = self._public(row, state, task.get("task_chat_labels") or {})
-            public["role"] = _role(task, row["id"])
-            # A pinned recipient stays visible even while offline or sharing is paused.
-            public["lead"] = row.get("lead") is True
+            public = self._public(row, state, identity)
+            revision = live.get("transcript_revision")
+            if (state == live.get("state") == "idle" and row["kind"] == "tmux"
+                    and row["agent"] in CONVERSATION_AGENTS and not row.get("isolation_id")
+                    and not live.get("native_busy") and not live.get("native_side")
+                    and isinstance(revision, str) and re.fullmatch(r"[a-f0-9]{24}", revision)
+                    and _binding(live) == row["binding"]):
+                public["transcript_revision"] = revision
             public["can_lead"] = row is not assignee and self._can_lead(task, row)
+            sleep = getattr(self.hub, "idle_sessions", None)
+            if sleep and row is not assignee:
+                if sleep.sleeping(task, row) and state != "idle":
+                    public["sleeping"] = True
+                    if state == "starting" and resolved.get("state") == "absent":
+                        public["state"] = state = "changed"
+                elif state == "idle" and not live.get("attached") and sleep.eligible(task, row):
+                    public["can_sleep"] = True
             if (row is not assignee and state in ("starting", "unavailable", "changed")
                     and self._history_capable(row)):
                 public["history_available"] = True
@@ -451,19 +521,13 @@ class TaskChats:
                 public.update({k: live[k] for k in ("model", "effort") if live.get(k)})
             return public
 
-        members = list(await asyncio.gather(*(describe(row) for row in rows)))
-        for member in members:
-            if sum(m["handle"] == member["handle"] for m in members) > 1:
-                member["handle"] += "-" + re.sub(r"[^\w-]+", "-", member["node"].lower())
-        return members
+        return list(await asyncio.gather(*(describe(row, identity) for row, identity in roster)))
 
-    def _public(self, row: dict, state: str, labels: dict) -> dict:
-        custom = labels.get(row["id"]) if isinstance(labels.get(row["id"]), str) else ""
+    def _public(self, row: dict, state: str, identity: dict) -> dict:
         data = {k: row[k] for k in ("id", "node", "session", "agent", "kind")}
-        data.update(label=custom or row["label"], default_label=row["label"], custom_label=custom, state=state,
+        data.update(identity or self._identity({}, row), default_label=row["label"], state=state,
                     preset=row.get("preset", ""), model=row.get("model", ""), effort=row.get("effort", ""),
                     previous=len(row.get("previous") or []), readable=not row["binding"].startswith("pane:"))
-        data["handle"] = handle(data["label"])
         if row.get("command_requests_session") == row["session"] and row["agent"] == "codex":
             data["command_requests"] = True
         if sid := row.get("isolation_id"):
@@ -516,7 +580,7 @@ class TaskChats:
     async def _roster_with(self, tid: str, row: dict) -> dict:
         data = await self.list(tid)
         chosen = next((p for p in data["participants"] if p["id"] == row["id"]), None)
-        return {**data, "participant": chosen or dict(self._public(row, "changed", {}), role="")}
+        return {**data, "participant": chosen or self._public(row, "changed", {})}
 
     @staticmethod
     def validate_role(value: object) -> str:
@@ -606,7 +670,7 @@ class TaskChats:
         return task, rows[0], self._connection(rows[0]["node"])
 
     async def history(self, tid: str, member: str, *, before: int | None = None, limit: int = 80) -> dict:
-        """Web-only read of a stored conversation. Never launch a process or read the old terminal."""
+        """Read a stored conversation. Never launch a process or read the old terminal."""
         _, row, conn = self._stored_cli(tid, member)
         try:
             page = await conn.call("conversation_history", conversation=row["binding"], before=before, limit=limit)
@@ -655,11 +719,18 @@ class TaskChats:
         if (target.get("conversation") != row["binding"] or target.get("managed_resume") is not True
                 or target.get("running") is not True or target.get("ready") is not True):
             raise TaskChatConflict("The original chat is not ready. Check its terminal on the Agents page.")
+        sleep = getattr(self.hub, "idle_sessions", None)
+        slept = sleep and sleep.sleeping(task, current)
         if target["session"] != row["session"]:
             row = dict(row, session=target["session"])
             if self._busy(row):
                 raise TaskChatConflict("The resumed terminal is reserved. Try again when it is idle.")
+            if slept:
+                row.setdefault("roster_session", key[1])
             self._save_member(tid, row, previous_session=key[1])
+        elif slept:
+            sleep.forget(task, current)
+            self.hub.changed()
         return await self._roster_with(tid, row)
 
     async def _snapshot(self, row: dict, conn, session: str, **page) -> dict:
@@ -667,7 +738,7 @@ class TaskChats:
         try:
             snapshot = await conn.call("read", session=session, **native, **page)
         except (HTTPException, OSError, RuntimeError) as error:
-            raise TaskChatConflict("The participant chat could not be read.") from error
+            raise TaskChatUnavailable("The participant chat could not be read.") from error
         if self._isolation_for(row):
             if session != row["session"]:
                 raise TaskChatConflict("The isolated terminal moved. Refresh the chat.")
@@ -732,6 +803,9 @@ class TaskChats:
         if node_allowed is not None and not node_allowed(row["node"]):
             raise TaskChatConflict("This chat is outside the caller's node policy.")
         self._isolation_for(row, tid)
+        sleep = getattr(self.hub, "idle_sessions", None)
+        if sleep and sleep.sleeping(self.hub.tasks.get(tid), row):
+            return dict(await self.history(tid, participant_id, limit=limit), verified_idle=False)
         try:
             conn, state, session = await self._live(row, follow_cli=True)
             snapshot = await self._snapshot(row, conn, session, limit=limit, screen=row["binding"].startswith("pane:"))
@@ -763,12 +837,26 @@ class TaskChats:
         outgoing = text + ("\n\n" + context if context else "")
         return await self.dispatch(tid, row, conn, outgoing, files=[], submit=True)
 
-    async def dispatch(self, tid: str, row: dict, conn, text: str, *, files: list[dict], submit: bool, **_) -> dict:
+    async def dispatch(self, tid: str, row: dict, conn, text: str, *, files: list[dict], submit: bool,
+                       side_binding: str = "", **_) -> dict:
         target = (row["node"], row["session"])
         if target in self._sending:
             raise TaskChatConflict("The participant is busy or has a message being sent.")
+        # Choose once, before a first-message brief can obscure a CLI command.
+        # A lost receipt must never fall through to a second, unverified paste.
+        verify = (submit and row["node"] == "mac" and row["kind"] == "tmux" and row["agent"] == "agy"
+                  and row["binding"].startswith("agy:") and not text.lstrip().startswith(("/", "!"))
+                  and conn.info.get("relay_send") is True and conn.info.get("delivery_receipts") is True
+                  and (not files or conn.info.get("gemini_task_files") is True))
+        if side_binding:
+            if (side_binding != row["binding"] or row.get("isolation_id") or row["kind"] != "tmux"
+                    or row["node"] != "mac" or not submit or files or not conn.info.get("relay_send")):
+                raise TaskChatConflict("Cannot verify the original main chat.")
+            verify = True
         task = self.hub.tasks.get(tid)
         if isolation := self._isolation_for(row, tid):
+            if side_binding:
+                raise TaskChatConflict("Side questions are unavailable in isolated chats.")
             isolation.check_message(text, files)
             if submit:
                 text = _private_prompt(text, _role(task, row["id"]))
@@ -781,22 +869,38 @@ class TaskChats:
                 text = f"{self.brief(task, row, me)}\n\n{text}"
             others = [m for m in members if m["id"] != row["id"]]
             text += self._notes(task, me, others, conn.info, row["agent"])
-        binding = {"conversation_id": row["binding"]} if row["kind"] == "gui" else {}
+        if side_binding:
+            current = await self._member(tid, row["id"])
+            if (current["binding"] != side_binding or (current["node"], current["session"]) != target
+                    or self._isolation_for(current, tid)):
+                raise TaskChatConflict("The main chat changed before sending.")
         if self._busy(row):
             raise TaskChatConflict("This participant has an active task or a message being sent.")
         self._sending[target] = tid
         try:
-            result = await conn.call("send", timeout=180, session=row["session"], text=text, files=files,
-                                     submit=submit, **binding)
+            if verify:
+                result = await conn.call("relay_send", timeout=180, session=row["session"],
+                                         conversation=row["binding"], text=text.replace("\r\n", "\n"),
+                                         **({"files": files} if files else {}))
+            else:
+                binding = {"conversation_id": row["binding"]} if row["kind"] == "gui" else {}
+                result = await conn.call("send", timeout=180, session=row["session"], text=text, files=files,
+                                         submit=submit, **binding)
         except Exception as error:
             if _submit_not_attempted(error):
                 raise TaskChatConflict(_run_error_detail(error)) from error
             result = None
         finally:
             self._sending.pop(target, None)
-        if isinstance(result, dict) and result.get("ok") is True:
+        if verify and isinstance(result, dict) and result.get("delivery") == "not_attempted":
+            raise TaskChatConflict(result.get("error") or "The agent is not ready. Check Terminal before sending.")
+        if (isinstance(result, dict) and result.get("ok") is True
+                and (not verify or result.get("delivery") == "delivered")):
             self._after_send(tid, row["id"])
             return result
+        if verify:
+            return {"ok": False, "delivery": "unknown",
+                    "error": "Delivery unconfirmed. Check the terminal and chat before retrying."}
         return {"ok": False, "delivery": "unknown",
                 "error": "Could not confirm the message. Check the original chat before trying again."}
 
@@ -804,7 +908,7 @@ class TaskChats:
     def brief(self, task: dict, row: dict, me: dict) -> str:
         """What a member is told when it joins: the task, where its file is, and its name in the group."""
         path = self.hub.from_rel(row["node"], task["rel"])
-        lines = [f"[AIHub task {task['id']}] {_named(me)} · {task['title']}"]
+        lines = [f"[AIHub task {task['id']}] {_named(me, row.get('agent'))} · {task['title']}"]
         if task.get("description"):
             lines += ["", task["description"][:4000]]
         if task.get("acceptance"):
@@ -842,6 +946,9 @@ class TaskChats:
             if previous_session != row["session"]:
                 history = [sid for sid in _previous_sessions(row) if sid != previous_session]
                 row["previous_sessions"] = history[-15:] + [previous_session]
+        sleep = getattr(self.hub, "idle_sessions", None)
+        retired = [r for r in self._stored(task) if r["id"] in (row["id"], replacing)
+                   and sleep and sleep.sleeping(task, r)]
         rows = [r for r in self._stored(task) if r["id"] not in (row["id"], replacing)]
         roles = _roles(task, row["id"], role)
         if (previous_session and (task["assignee_node"], task["assignee_session"]) == (row["node"], previous_session)
@@ -853,6 +960,8 @@ class TaskChats:
             self.hub.tasks.save(task)
         else:
             self.hub.tasks.update(tid, {}, task_chats=rows + [row], task_chat_roles=roles)
+        for old in retired:
+            sleep.forget(task, old)
 
     def _after_send(self, tid: str, member_id: str) -> None:
         task = self.hub.tasks.get(tid)
@@ -886,7 +995,7 @@ class TaskChats:
 
     async def start(self, tid: str, node: str, preset: str, *, model: str = "", effort: str = "", name: str = "",
                     text: str = "", replace: str = "", fast: bool | None = None, isolated: bool = False,
-                    role: object = _UNCHANGED) -> dict:
+                    role: object = _UNCHANGED, permissions: str | None = None) -> dict:
         """Start a new session as a member (or as `replace`'s new session) and give it the task brief."""
         if role is not _UNCHANGED:
             self.validate_role(role)
@@ -932,7 +1041,7 @@ class TaskChats:
             me["relay_link"] = secrets.token_hex(6)
         launch_name = re.sub(r"[^A-Za-z0-9_-]", "-", f"{tid.lower()}-{preset}-{secrets.token_hex(8)}")
         prompt = (_private_prompt(text.strip(), assigned_role) if isolated else
-                  self.brief(task, {"node": node}, me) + f"\n\n{text.strip() or WAIT_NOTE}")
+                  self.brief(task, {"node": node, "agent": agent_guess}, me) + f"\n\n{text.strip() or WAIT_NOTE}")
         if agent_guess == "codex" and conn.info.get("os") == "macos":
             # Codex may close the rollout before our first poll. Give this terminal a unique
             # witness in the AIHub brief, independent of task title, cwd or the user's message.
@@ -941,6 +1050,8 @@ class TaskChats:
         if not isolated:
             prompt += self._notes(task, me, members, conn.info, agent_guess, update=bool(text.strip()))
         scope = {"isolated": True, "project": task["project"], "task_id": tid} if isolated else {}
+        if permissions is not None:
+            scope["permissions"] = permissions
         pane = await self.hub.launch(node, preset, cwd, prompt, name=launch_name,
                                      model=model, effort=effort, fast=speed, **scope)
         if (node == "mac" and not isolated and conn.info.get("launch_prompts")
@@ -1085,7 +1196,10 @@ class TaskChats:
         if any(r["id"] == member_id for r in rows):
             self.hub.tasks.update(tid, {}, task_chats=[r for r in rows if r["id"] != member_id],
                                   task_chat_roles=_roles(task, member_id, ""))
+            sleep = getattr(self.hub, "idle_sessions", None)
             for row in rows:
+                if row["id"] == member_id and sleep and sleep.sleeping(task, row):
+                    sleep.forget(task, row)
                 if row["id"] == member_id and row.get("isolation_id") and self.hub.isolation:
                     self.hub.isolation.revoke(row["isolation_id"])
         else:
@@ -1117,6 +1231,8 @@ class TaskChats:
                "done_when": [a["text"] for a in task.get("acceptance") or []], "members": []}
         for m in await self.participants(tid):
             entry = {k: m[k] for k in ("handle", "agent", "node", "state", "model", "effort")}
+            if m.get("sleeping"):
+                entry["state"] = "sleeping"
             if m.get("role"):
                 entry["role"] = m["role"]
             if m.get("lead"):
@@ -1157,6 +1273,8 @@ class TaskChats:
                                            before, limit)
             if page is None:
                 raise ValueError("That earlier session has not been saved by the hub.")
+        elif m.get("sleeping"):
+            page = await self.history(tid, m["id"], before=before, limit=limit)
         else:
             conn, _, sid = await self._live(row, follow_cli=True)
             kw = {"limit": limit, "screen": row["binding"].startswith("pane:")}

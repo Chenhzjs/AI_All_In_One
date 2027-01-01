@@ -13,7 +13,7 @@
 // The request can finish after its composer has been unmounted. Keep one draft per task in this tab only.
 const tpDrafts = new Map();
 const TP = {
-  id: "", members: [], links: [], pages: new Map(), readErrors: new Set(), timer: 0, pollRevision: 0,
+  id: "", members: [], links: [], pages: new Map(), readErrors: new Set(), timer: 0, pollRevision: 0, pollBatch: null,
   target: "", sig: "", briefOpen: false, draft: null, liveTimer: 0, liveReads: null,
   get sending() { return !!this.draft?.sending; },
   get files() { return this.draft?.files || []; }
@@ -22,6 +22,9 @@ const TP_POLL_MS = 2500;
 const tpBusy = (m) => ["busy", "attention"].includes(m.state);
 const tpUsable = (m) => !["offline", "unavailable", "changed", "starting"].includes(m.state);
 const tpSaved = taskMemberHasHistory;
+const tpSleeping = m => m?.sleeping === true && !m.isolation_id && tpSaved(m);
+const tpCanSleep = m => m?.can_sleep === true && m.kind === "tmux" && !m.isolation_id
+  && m.state === "idle" && !m.delivery && !m.sleeping;
 // History is scoped to a task member. It must never grant access to a stale pane or a send route.
 const tpReaderMember = (node, session, id) => resolveTaskMember(TP.members, node, session, id);
 const tpUrl = (m, extra = "") => `/api/nodes/${encodeURIComponent(m.node)}/sessions/${encodeURIComponent(m.session)}`
@@ -44,15 +47,23 @@ function pageTask() {
       <button class="icon-btn" id="tp-back" title="Back to tasks" aria-label="Back">${ic("back")}</button>
       <div class="tp-title"><h1 id="tp-name"></h1><div class="tp-sub" id="tp-sub"></div></div>
       <div class="tp-members" id="tp-members" aria-label="Agents on this task"></div>
-      <button class="btn ghost sm hidden" id="tp-links" title="Search and link local Codex chats">${ic("chat")}<span class="lbl">Linked chats</span><span id="tp-link-count"></span></button>
-      <button type="button" class="btn ghost sm hidden" id="tp-discuss" aria-haspopup="dialog" aria-label="Discuss" title="Start a discussion">${ic("discuss")}<span>Discuss</span></button>
-      <button class="icon-btn tp-share" id="tp-share"></button>
-      <button class="btn ghost sm" id="tp-details" title="All task fields: outcomes, checklist, comments, activity">${ic("file")}<span class="lbl">Details</span></button>
-      <div id="tp-more"></div>
+      <div class="tp-actions" role="group" aria-label="Task actions">
+        <button class="btn ghost sm hidden" id="tp-links" title="Search and link local Codex chats">${ic("chat")}<span class="lbl">Linked chats</span><span id="tp-link-count"></span></button>
+        <button type="button" class="btn ghost sm hidden" id="tp-discuss" aria-haspopup="dialog" aria-label="Discuss" title="Start a discussion">${ic("discuss")}<span class="lbl">Discuss</span></button>
+        <button class="icon-btn tp-share" id="tp-share"></button>
+        <button class="btn ghost sm" id="tp-details" aria-label="Details" title="All task fields: outcomes, checklist, comments, activity">${ic("file")}<span class="lbl">Details</span></button>
+        <button type="button" id="tp-btw-toggle" class="btn ghost sm btw-toggle hidden" title="Ask a side question" aria-controls="tp-btw" aria-expanded="false">BTW</button>
+        <button type="button" class="icon-btn" id="tp-flow-toggle" title="Conversation flow" aria-label="Conversation flow" aria-expanded="false" aria-controls="tp-flow">${ic("handoff")}</button>
+        <div id="tp-more"></div>
+      </div>
     </header>
     <div id="tp-launch-slot"></div>
-    <div class="tp-brief" id="tp-brief"></div>
     <div id="tp-isolation" class="iso-bar hidden"></div>
+    <div id="tp-context">
+    <button type="button" id="tp-activity" aria-controls="tp-brief tp-relay tp-discussion" aria-expanded="false">
+      ${ic("chev")}Activity<span></span>
+    </button>
+    <div class="tp-brief" id="tp-brief"></div>
     <details class="tp-relay hidden" id="tp-relay" aria-label="Agent collaboration">
       <summary><span aria-live="polite"></span>${ic("chev")}</summary>
       <div class="tp-relay-list"></div>
@@ -63,13 +74,19 @@ function pageTask() {
         <span class="td-name"><span class="td-label"></span><b></b></span>
         <span class="td-open-hint"></span>${ic("chev")}
       </button>
-      <a class="btn ghost xs td-roundtable" href="#discuss/${encodeURIComponent(t.id)}" title="Open roundtable" aria-label="Open roundtable">${ic("discuss")}<span>Roundtable</span></a>
+      <a class="btn ghost xs td-roundtable" href="#discuss/${encodeURIComponent(t.id)}" title="Open Discuss" aria-label="Open Discuss">${ic("discuss")}<span>Discuss</span></a>
       <div class="td-controls"></div>
     </section>
+    </div>
+    <div class="flow-layout">
+    <div class="flow-main">
     <div class="stage"><div id="tp-chat" class="chat"></div></div>
     <div class="dock">
+      <details id="tp-broadcast" hidden></details>
       <div class="tp-suggest hidden" id="tp-suggest" role="listbox"></div>
       <form class="composer" id="tp-form">
+        <div id="tp-candidates" role="group" aria-label="Choose a recipient" hidden></div>
+        <div id="tp-broadcast-targets" class="small muted" hidden></div>
         <div class="chips" id="tp-chips"></div>
         <div class="small muted hidden" id="tp-image-note">${esc(isolatedImageNotice)}</div>
         <textarea id="tp-input" rows="1" placeholder="Message the agents… (@ to choose who; paste or drop files)"></textarea>
@@ -86,6 +103,9 @@ function pageTask() {
           <button class="send" id="tp-send" type="submit" title="Send" aria-label="Send">${ic("send")}</button>
         </div>
       </form>
+    </div></div>
+    <aside id="tp-flow" aria-label="Conversation flow" hidden></aside>
+    <aside id="tp-btw" class="btw" aria-label="Side question" hidden></aside>
     </div></section>`;
 }
 
@@ -93,13 +113,22 @@ function leaveTaskPage() {
   if (!TP.id) return;
   const draft = TP.draft, input = $("#tp-input");
   if (input) draft.text = input.value;
-  if (!draft.text && !draft.files.length && !draft.sending) tpDrafts.delete(TP.id);
+  if (!draft.text && !draft.files.length && !draft.sending && !draft.batch) tpDrafts.delete(TP.id);
   TP.draft = null;
   TP.launch?.dispose();
   TP.launch = null;
   TP.discussion?.close();
   TP.discussion = null;
+  TP.btw?.dispose();
+  TP.btw = null;
+  TP.flow?.dispose();
+  TP.flow = null;
+  TP.exchanges = null;
+  TP.headerObserver?.disconnect();
+  TP.headerObserver = null;
   ++TP.pollRevision;
+  TP.pollBatch?.controller.abort();
+  TP.pollBatch = null;
   stopTaskLive();
   $("#tp-link-dialog")?.close();
   $(".tp-relay-dialog[open]")?.close();
@@ -113,12 +142,19 @@ function mountTaskPage(t) {
   const draft = tpDrafts.get(t.id) || {text:"", files:[], sending:false, recipient:null};
   tpDrafts.set(t.id, draft);
   Object.assign(TP, { id: t.id, members: [], links: [], pages: new Map(), readErrors: new Set(), sig: "", briefOpen: false,
-                      draft, target: draft.recipient?.id || LS.get("aihub.tp-target:" + t.id, "") });
+                      draft, target: draft.recipient?.id || taskDefaultRecipient(t.id) });
   TP.launch = mountLaunchPrompts();
   TP.discussion = mountDiscussion();
+  TP.flow = mountConversationFlow(t);
+  TP.btw = mountSideQuestion("tp");
   renderTaskShortcuts("t");
   $("#tp-back").onclick = () => { location.hash = "tasks"; };
   $("#tp-details").onclick = () => openTask(t.id);
+  $("#tp-activity").onclick = e => {
+    const expanded = $("#tp-context").classList.toggle("expanded");
+    e.currentTarget.setAttribute("aria-expanded", String(expanded));
+    if (!expanded) $("#tp-relay").open = false;
+  };
   $("#tp-share").onclick = toggleSharing;
   $("#tp-links").onclick = openTaskLinks;
   const input = $("#tp-input");
@@ -147,6 +183,19 @@ function mountTaskPage(t) {
   };
   input.onpaste = e => { if (e.clipboardData?.files?.length) { e.preventDefault(); transfer(e.clipboardData); } };
   const page = $("#tp");
+  // The header can gain rows when the details panel opens. Keep long menus
+  // scrollable inside the task instead of clipping their last actions.
+  const header = $(".tp-head", page);
+  const fitMenus = () => {
+    for (const menu of $$("details[open] > .more-items", header)) {
+      const space = page.getBoundingClientRect().bottom - menu.getBoundingClientRect().top - 8;
+      menu.style.maxHeight = Math.max(0, Math.floor(space)) + "px";
+    }
+  };
+  header.addEventListener("toggle", fitMenus, true);
+  TP.headerObserver = new ResizeObserver(fitMenus);
+  TP.headerObserver.observe(page);
+  TP.headerObserver.observe(header);
   page.ondragover = (e) => { if (e.dataTransfer?.types?.includes("Files")) { e.preventDefault(); page.classList.add("dropping"); } };
   page.ondragleave = (e) => { if (!page.contains(e.relatedTarget)) page.classList.remove("dropping"); };
   page.ondrop = (e) => { page.classList.remove("dropping"); if (e.dataTransfer?.files?.length) { e.preventDefault(); transfer(e.dataTransfer); } };
@@ -167,7 +216,9 @@ function renderTaskHeader() {
   const t = tpTask();
   if (!t || !$("#tp")) return;
   $("#tp-name").textContent = t.title;
+  $("#tp-name").title = t.title;
   if (t.context_sharing === "off") TP.discussion?.update(null);
+  if (t.context_sharing === "off") TP.flow?.clearShared();
   const statuses = STATUS.map(([v, l]) => `<option value="${v}" ${t.status === v ? "selected" : ""}>${l}</option>`).join("");
   $("#tp-sub").innerHTML = `<span class="idchip">${esc(t.id)}</span>
     <select class="tp-status st-${esc(t.status)}" id="tp-status" aria-label="Status">${statuses}</select>
@@ -183,6 +234,7 @@ function renderTaskHeader() {
   share.setAttribute("aria-pressed", String(on));
   $("#tp-more").innerHTML = moreMenu(`<button type="button" data-tp="run">${ic("send2")}Run with acceptance check</button>
     <button type="button" data-tp="verify">${ic("check")}Verify independently</button>
+    ${state.hub?.token_usage ? `<button type="button" data-tp="usage">${ic("usage")}Token usage</button>` : ""}
     <button type="button" data-tp="file">${ic("file")}Open task file</button>
     <button type="button" class="danger" data-tp="delete">${ic("trash")}Delete task</button>`, "More task actions");
   $$("[data-tp]", $("#tp-more")).forEach((b) => (b.onclick = () => taskMenuAction(b.dataset.tp, t)));
@@ -209,6 +261,7 @@ function renderBrief(t) {
 }
 
 async function taskMenuAction(action, t) {
+  if (action === "usage") { location.hash = "usage/" + encodeURIComponent(t.id); return; }
   if (action === "run") return openAssign(t);
   if (action === "file") return previewFile(t.rel);
   if (action === "verify") {
@@ -238,7 +291,7 @@ function setPageMembers(members) {
   renderIsolationBar($("#tp-isolation"), members.filter(m => m.isolation_id));
   // TP.target is the next default. A draft's bound recipient always takes precedence.
   const lead = tpLead()?.id;
-  if (lead !== priorLead) TP.target = lead || LS.get("aihub.tp-target:" + TP.id, "");
+  if (lead !== priorLead) TP.target = lead || taskDefaultRecipient(TP.id);
   // Do not redirect a draft to the next idle agent when its recipient goes offline.
   else if (!TP.target && previous && members.some(m => m.id === previous.id && !tpUsable(m))) TP.target = previous.id;
   for (const [id, page] of TP.pages) {
@@ -258,7 +311,8 @@ function renderMembers() {
   if (!box) return;
   const dot = (m) => `<span class="tp-dot ${tpBusy(m) ? "busy" : tpUsable(m) ? "ok" : "off"}"></span>`;
   box.innerHTML = TP.members.map((m) => `<details class="more-menu tp-member${m.lead ? " lead" : ""}" data-member="${esc(m.id)}">
-      <summary title="${esc(m.handle)}${m.role ? " · " + esc(m.role) : ""}${m.lead ? " · Lead" : ""} · ${esc(agentInfo(m).label)} on ${esc(m.node)}${m.model ? " · " + esc(modelLabel(m.model)) : ""} · ${esc(m.state)}">
+      <summary aria-label="${esc([memberDisplay(m),m.lead && 'Lead',tpSleeping(m) ? 'Sleeping' : m.state].filter(Boolean).join(' · '))}"
+          title="${esc(memberDisplay(m))}${m.lead ? " · Lead" : ""} · ${esc(memberTerminal(m))} on ${esc(m.node)}${m.model ? " · " + esc(modelLabel(m.model)) : ""} · ${tpSleeping(m) ? "Sleeping" : esc(m.state)}">
         ${taskAgentAvatar(m, "sm")}${dot(m)}</summary>
       <div class="more-items tp-member-card"></div></details>`).join("")
     + `<button class="icon-btn tp-add" id="tp-add" title="Add an agent to this task" aria-label="Add an agent">${ic("plus")}</button>`;
@@ -284,19 +338,22 @@ function fillMemberCard(el, m) {
   const machine = state.nodes.find(n => n.name === m.node);
   const preset = m.preset || Object.entries(machine?.agent_options || {}).find(([, o]) => o.agent === m.agent)?.[0]
     || machine?.presets?.find(name => name === m.agent);
+  const nextMode = !m.isolation_id && startPermissionProfile(machine, preset)?.fallback;
   const configurable = !m.isolation_id && tpUsable(m) && CLI_CHATS.has(m.agent) && m.kind === "tmux" && m.readable !== false
     && (nodeOptions(m.node, preset) || (machine?.model_refresh === true && preset));
-  card.innerHTML = `<div class="tp-card-head">${taskAgentAvatar(m, "sm")}<div><b>${esc(m.handle)}</b> <span class="tag" data-lead>Lead</span>
+  card.innerHTML = `<div class="tp-card-head">${taskAgentAvatar(m, "sm")}<div><b>${memberMarkup(m)}</b> <span class="tag" data-lead>Lead</span>
       <small class="muted" data-member-status></small></div></div>
     <label class="tp-field"><span>Name</span><input id="tpm-name" value="${esc(m.label)}" maxlength="48"></label>
     ${taskRoleField("tpm", m.role)}
     ${configurable ? `<div class="tp-row" id="tpm-opts"></div>
-      <small class="muted">Changing these restarts the session and continues the same conversation.</small>` : ""}
+      <small class="restart-hint ${nextMode?.warn ? "warn" : "muted"}">Changing these restarts the same chat${nextMode ? " with " + esc(nextMode.label) : ""}.${nextMode?.warn && nextMode.hint ? " " + esc(nextMode.hint) : ""}</small>` : ""}
     <div class="tp-card-actions"><button type="button" class="btn primary xs" id="tpm-save">Save</button><span class="grow"></span></div>
     <hr>
     <button type="button" id="tpm-lead">${ic("flag")}<span><b></b><small></small></span></button>
     <a href="${sessHash(m.node, m.session, TP.id, m.id)}">${ic("terminal")}Open its own chat &amp; terminal</a>
-    <button type="button" id="tpm-resume" class="hidden">${ic("restore")}Resume chat</button>
+    <button type="button" id="tpm-sleep" class="hidden" aria-label="Sleep session">${ic("pause")}<span><b>Sleep session</b>
+      <small></small></span></button>
+    <button type="button" id="tpm-resume" class="hidden">${ic("restore")}<span>Resume chat</span></button>
     ${supportsMcpReload(m) ? `<button type="button" id="tpm-reload" disabled>${ic("tool")}Reload MCP</button>` : ""}
     ${supportsCommandRequests(m) ? `<button type="button" id="tpm-commands" disabled>${ic("terminal")}Enable command requests</button>` : ""}
     ${m.kind === "tmux" && !m.isolation_id ? `<button type="button" id="tpm-new">${ic("restore")}New session${m.previous ? ` <small class="muted">(${m.previous} earlier)</small>` : ""}</button>` : ""}
@@ -324,7 +381,7 @@ function fillMemberCard(el, m) {
     return body;
   };
   const reload = $("#tpm-reload", card), save = $("#tpm-save", card), resume = $("#tpm-resume", card);
-  const commands = $("#tpm-commands", card);
+  const commands = $("#tpm-commands", card), sleep = $("#tpm-sleep", card);
   const lead = $("#tpm-lead", card);
   const sync = () => {
     const live = TP.members.find(row => row.id === m.id && taskMemberContinues(row, m.node, m.session));
@@ -335,6 +392,16 @@ function fillMemberCard(el, m) {
     else link.removeAttribute("href");
     resume.classList.toggle("hidden", !!m.isolation_id || live?.resume_available !== true || !!online);
     const dirty = Object.keys(changes()).length > 0;
+    const draft = !!TP.draft?.text || TP.files.length > 0;
+    const changing = sessionChanges.has(TP.id + "/" + m.id);
+    sleep.classList.toggle("hidden", !tpCanSleep(live) || live.session !== m.session);
+    sleep.disabled = save.disabled || changing || TP.sending || dirty || draft;
+    $("small", sleep).textContent = dirty ? "Save or discard your changes first." : draft ? "Send or clear your draft first."
+      : "Keeps this chat. Sleeps after 24 hours idle and wakes on assignment.";
+    if (!changing) $("span", resume).textContent = (tpSleeping(live) ? "Wake session" : "Resume chat")
+      + (nextMode ? " · " + nextMode.label : "");
+    resume.classList.toggle("warn-t", nextMode?.warn === true);
+    resume.title = nextMode?.hint || "";
     const isLead = !!live?.lead;
     $("[data-lead]", card).classList.toggle("hidden", !isLead);
     lead.classList.toggle("hidden", !isLead && !live?.can_lead);
@@ -344,10 +411,9 @@ function fillMemberCard(el, m) {
     $("b", lead).textContent = action;
     $("small", lead).textContent = dirty ? "Save or discard your changes first."
       : isLead ? "Use the last recipient by default" : "Receive new messages and delegate work";
-    resume.disabled = save.disabled || live?.delivery?.state === "pending" || TP.sending || dirty;
+    resume.disabled = save.disabled || changing || live?.delivery?.state === "pending" || TP.sending || dirty;
     if (commands) {
       const eligible = supportsCommandRequests(live) && live.session === m.session;
-      const draft = !!TP.draft?.text || TP.files.length > 0;
       const busy = live?.state !== "idle" || !!live.delivery || TP.sending;
       commands.classList.toggle("hidden", !eligible);
       commands.disabled = !eligible || save.disabled || dirty || draft || busy;
@@ -356,7 +422,7 @@ function fillMemberCard(el, m) {
     }
     const fast = typeof live?.fast_active === "boolean" ? (live.fast_active ? " · Fast on" : " · Fast off") : "";
     $("[data-member-status]", card).textContent =
-      `${m.isolation_id ? "Isolated · " : ""}${agentInfo(m).label} on ${m.node} · ${tpSaved(live) ? "Read only" : live?.state || "unavailable"}${fast}`;
+      `${m.isolation_id ? "Isolated · " : ""}${memberTerminal(m)} on ${m.node} · ${tpSleeping(live) ? "Sleeping" : tpSaved(live) ? "Read only" : live?.state || "unavailable"}${fast}`;
     if (!reload) return;
     // Setup checks the node's saved configuration. Only an older terminal that missed it needs a restart.
     if (!online || !supportsMcpReload(live) || live.mcp_reload_needed !== true) {
@@ -383,13 +449,11 @@ function fillMemberCard(el, m) {
     if (result) toast(participant ? `${m.handle} is the task lead` : "Task lead removed");
     else if (card.isConnected) { save.disabled = false; sync(); }
   };
-  resume.onclick = async () => {
+  for (const button of [sleep, resume]) button.onclick = async () => {
     sync();
-    if (resume.disabled || resume.classList.contains("hidden")) return;
-    resume.disabled = save.disabled = true;
-    resume.textContent = "Resuming…";
-    const result = await memberRequest("POST", `/chats/${encodeURIComponent(m.id)}/resume`, {});
-    if (result) toast(`Resumed ${m.handle}`);
+    if (button.disabled || button.classList.contains("hidden") || !card.isConnected) return;
+    save.disabled = true;
+    await changeTaskSession(m.id, button, button === sleep ? "sleep" : "resume");
     el.open = false;
   };
   if (reload) reload.onclick = async () => {
@@ -428,12 +492,34 @@ function fillMemberCard(el, m) {
   };
   $("#tpm-remove", card).onclick = async () => {
     const warning = m.isolation_id ? " This revokes file access and closes pending reviews." : "";
-    if (!confirm(`Remove ${m.handle} from ${TP.id}? Its session keeps running.${warning}`)) return;
+    if (!confirm(`Remove ${m.handle} from ${TP.id}?${tpSleeping(m) ? "" : " Its session keeps running."}${warning}`)) return;
     el.open = false;
     await memberRequest("DELETE", `/chats/${encodeURIComponent(m.id)}`, {});
   };
   const fresh = $("#tpm-new", card);
   if (fresh) fresh.onclick = () => { el.open = false; openAddMember(m); };
+}
+
+// Keep the same request guard across menu reopenings, timeline redraws and wake shortcuts.
+const sessionChanges = new Set();
+async function changeTaskSession(id, button, action) {
+  const m = TP.members.find(row => row.id === id), key = TP.id + "/" + id;
+  const sleep = action === "sleep";
+  if (!button.isConnected || button.disabled || !m || m.isolation_id || m.delivery?.state === "pending"
+      || TP.sending || sessionChanges.has(key) || state.route !== "t/" + TP.id) return;
+  if (sleep ? !tpCanSleep(m) : !m.resume_available || tpUsable(m)) return;
+  sessionChanges.add(key);
+  button.disabled = true;
+  const label = $("b", button) || $("span", button) || button, text = label.textContent;
+  label.textContent = sleep ? "Closing terminal…" : tpSleeping(m) ? "Waking…" : "Resuming…";
+  try {
+    const result = await memberRequest("POST", `/chats/${encodeURIComponent(id)}/${action}`, {});
+    if (result) toast(sleep ? `${m.handle} is sleeping` : `Resumed ${m.handle}`);
+  } finally {
+    sessionChanges.delete(key);
+    button.disabled = false;
+    label.textContent = text;
+  }
 }
 
 async function memberRequest(method, path, body) {
@@ -641,6 +727,8 @@ function openAddMember(replacing = null) {
   TP.launch?.settings($("#am-trust", dlg));
   const history = historyPicker($("#am-history", dlg), go, true);
   const isolation = isolationOption($("#am-isolation", dlg), tpTask()?.project, true);
+  const options = $("#am-opts", dlg);
+  $("#am-isolation", dlg).onchange = () => syncIsolatedPermissions(options, isolation.checked());
   let optionsFor = "";
   let lastRows = "";
   const selectedChat = () => $("input:enabled:checked", picker)?._session;
@@ -698,7 +786,8 @@ function openAddMember(replacing = null) {
     isolation.configure(node, preset, !replacing && mode === "new");
     if (mode === "resume") return history.start(node, preset);
     const key = JSON.stringify([node, preset]);
-    fillSessionOptions($("#am-opts", dlg), "am", node, preset, optionsFor === key ? current : current || {});
+    fillSessionOptions(options, "am", node, preset, optionsFor === key ? current : current || {});
+    syncIsolatedPermissions(options, isolation.checked());
     optionsFor = key;
   };
   $("#am-node", dlg).onchange = fillPresets;
@@ -711,7 +800,7 @@ function openAddMember(replacing = null) {
     clearTimeout(pickerTimer);
     ++pickerRevision;
     history.stop();
-    modelMenus.delete($("#am-opts", dlg));
+    modelMenus.delete(options);
     go.textContent = "Add";
     go.disabled = false;
     $("#am-source", dlg).classList.toggle("hidden", mode === "link");
@@ -757,8 +846,9 @@ function openAddMember(replacing = null) {
         result = await post(`/api/tasks/${encodeURIComponent(TP.id)}/members`, {
           node: $("#am-node", dlg).value, preset: $("#am-preset", dlg).value,
           ...(isolation.checked() ? {isolated: true} : {}),
-          model: $("#am-model", dlg)?.value || "", effort: $("#am-effort", dlg)?.value || "", ...fastOption($("#am-opts", dlg)),
-          ...roleOption, name: $("#am-name", dlg)?.value || "", text: $("#am-text", dlg).value, replace: replacing?.id || "" });
+          model: $("#am-model", dlg)?.value || "", effort: $("#am-effort", dlg)?.value || "", ...fastOption(options),
+          ...startPermissionsOption(options, isolation.checked()), ...roleOption,
+          name: $("#am-name", dlg)?.value || "", text: $("#am-text", dlg).value, replace: replacing?.id || "" });
       }
       if (taskId !== TP.id) { dlg.close(); return; }
       if (result.participants) setPageMembers(result.participants);
@@ -833,7 +923,7 @@ function openTaskLinks() {
   };
   const updated = (item) => item.updated || item.mtime || 0;
   const age = (ts) => ts ? "Updated " + ago(ts, " ago") : "";
-  const memberStatus = (m) => [agentInfo(m).label + (m.kind === "tmux" ? " CLI" : ""), tpSaved(m) ? "Disconnected · Read only" : TASK_GROUP_STATE[m.state] || m.state,
+  const memberStatus = (m) => [agentInfo(m).label + (m.kind === "tmux" ? " CLI" : ""), tpSleeping(m) ? "Sleeping" : tpSaved(m) ? "Disconnected · Read only" : TASK_GROUP_STATE[m.state] || m.state,
     age(lastMessage(memberPage(m)))].filter(Boolean).join(" · ");
   const readable = (m) => tpSaved(m) || (m && m.readable && tpUsable(m));
   const rendered = new Map();
@@ -858,7 +948,7 @@ function openTaskLinks() {
   function drawMembers() {
     members.classList.toggle("hidden", !!results || !!query.value.trim() || !TP.members.length);
     rows(members, '<b class="small">Task conversations</b>' + TP.members.map(m =>
-      `<div class="tl-item" data-id="${esc(m.id)}"><div class="grow"><b>${esc(m.handle)}</b>
+      `<div class="tl-item" data-id="${esc(m.id)}"><div class="grow"><b>${memberMarkup(m)}</b>
         <div class="small muted">${esc(memberStatus(m))}</div></div>
         <button class="btn ghost sm" data-member-view ${readable(m) ? "" : "disabled"}>View</button></div>`).join(""));
   }
@@ -1011,7 +1101,7 @@ function openTaskLinks() {
       r.page = page;
       r.total = page.total;
       r.revision = page.revision || updated(page);
-      find("#tl-heading").textContent = r.member ? item.handle : page.title || item.title || r.id;
+      find("#tl-heading").textContent = r.member ? memberDisplay(item) : page.title || item.title || r.id;
       find("#tl-info").textContent = r.member ? "Task conversation · " + memberStatus(item)
         : ["Linked reference", age(updated(page))].filter(Boolean).join(" · ");
     }
@@ -1023,14 +1113,15 @@ function openTaskLinks() {
     page.messages.forEach((m, i) => {
       if ((m.role !== "user" && m.role !== "assistant") || !m.text) return;
       const index = page.first + i;
-      const text = r.member && m.role === "user" ? tpUserText(m.text) : m.text;
-      const role = m.role === "user" ? (r.member && tpRelayLabel(m.text)) || "You" : r.member ? item.handle : "Codex";
+      const text = r.member ? tpMessageBody(m) : m.text;
+      const role = m.role === "user" ? (r.member && tpRelayLabel(m.text)) || "You" : r.member ? memberDisplay(item) : "Codex";
       const existing = find(`.tl-message[data-index="${index}"]`);
       // The Markdown renderer escapes markup and never loads remote images.
       if (existing) {
         existing.firstChild.textContent = role;
-        if (existing._source !== text || existing._directory !== dir) {
-          existing.lastChild.innerHTML = md(text, dir);
+        if (existing._source !== text || existing._directory !== dir || existing._images !== JSON.stringify(m.chat_images)) {
+          existing.lastChild.innerHTML = md(text, dir, m.chat_images);
+          existing._images = JSON.stringify(m.chat_images);
           existing._source = text;
           existing._directory = dir;
         }
@@ -1041,7 +1132,8 @@ function openTaskLinks() {
       row.dataset.index = index;
       row._source = text;
       row._directory = dir;
-      row.innerHTML = `<b class="small muted">${esc(role)}</b><div class="md">${md(text, dir)}</div>`;
+      row._images = JSON.stringify(m.chat_images);
+      row.innerHTML = `<b class="small muted">${esc(role)}</b><div class="md">${md(text, dir, m.chat_images)}</div>`;
       transcript.insertBefore(row, earlier || (before && index < Number(before.dataset.index)) ? before : null);
     });
     if (!find(".tl-message")) transcript.insertAdjacentHTML("beforeend", '<div class="tl-empty muted">No messages to display.</div>');
@@ -1211,7 +1303,7 @@ async function tpReviewExchange(box, x, url, retry) {
       return;
     }
     status.textContent = returnOnly
-      ? `Gemini received the question. Only the reply will go to ${x.from}. The question won't be sent again.`
+      ? `${x.to} received the question. Only the reply will go to ${x.from}. The question won't be sent again.`
       : `Share with ${x.from} for reference. Your latest request takes priority.`;
     const send = document.createElement("button");
     send.className = "btn primary sm";
@@ -1233,10 +1325,16 @@ async function tpReviewExchange(box, x, url, retry) {
 const discussionDrafts = new Map();
 const discussionSetups = new Map();
 const discussionPending = new Set();
+// Stage a single shared copy. Session-bound originals cannot be used by a whole table.
+const discussionUploads = new Map();
 const discussionMember = m => m.node === "mac" && m.kind === "tmux" && m.readable && !m.isolation_id
   && ["codex", "claude", "agy", "gemini"].includes(m.agent) && tpUsable(m);
 const discussionLive = d => ["starting", "active", "paused"].includes(d?.state);
-const discussionName = (d, id) => id === "user" ? "You" : d.members.find(m => m.id === id)?.handle || "Agent";
+function discussionName(d, id) {
+  if (id === "user") return "You";
+  const member = d.members.find(m => m.id === id);
+  return member ? memberDisplay(member) : "Agent";
+}
 
 function discussionLabel(d) {
   const state = {starting:"Starting", active:"Discussion", paused:"Paused", stopped:"Ended", finished:"Finished", blocked:"Blocked"};
@@ -1246,19 +1344,160 @@ function discussionLabel(d) {
   return [label, round, speaker].filter(Boolean).join(" · ");
 }
 
-function discussionControls(root, d, pending) {
+function discussionEndOption(setup = false) {
+  return `<div class="td-auto-end"><div class="fast-mode">
+    <label title="The host can summarize and end the discussion when the topic is settled.">
+      <input type="checkbox" role="switch" name="auto_end" aria-label="Let host wrap up"
+        ${setup ? 'checked aria-describedby="td-mode"' : ""}>
+      <span>Let host wrap up${setup ? '<small class="muted fast-hint" id="td-mode"></small>' : ""}</span>
+    </label>
+  </div></div>`;
+}
+
+function discussionControls(root, d, pending, submit) {
+  const option = $(".td-auto-end", root);
+  if (option) {
+    const toggle = $("input", option);
+    const available = d.rounds === 0 && ["active","paused"].includes(d.state) && !d.finishing;
+    option.classList.toggle("hidden", !available);
+    toggle.checked = d.auto_end === true;
+    toggle.disabled = pending || !available;
+    toggle.onchange = () => submit({action:"auto_end", id:d.id, enabled:toggle.checked});
+  }
   const box = $(".td-controls", root);
   const waiting = d.phase === "waiting" && !d.rounds;
-  const key = [d.state, waiting, d.finishing].join("|");
+  const key = [d.state, waiting, d.finishing, d.can_resume].join("|");
   if (box.dataset.state !== key) {
     box.dataset.state = key;
     const pause = waiting ? "" : d.state === "paused" ? '<button class="btn soft xs" data-discuss="resume">Resume</button>'
       : '<button class="btn ghost xs" data-discuss="pause">Pause</button>';
     const recap = '<button class="btn soft xs" data-discuss="summarize" title="Ask the host for a final summary">Summarize &amp; end</button>';
     const stop = '<button class="btn danger-t xs" data-discuss="stop" title="Stop scheduling turns without a summary">End now</button>';
-    box.innerHTML = ["active","paused"].includes(d.state) ? (d.finishing ? "" : pause + recap) + stop : "";
+    box.innerHTML = ["active","paused"].includes(d.state) ? (d.finishing ? "" : pause + recap) + stop
+      : d.can_resume === true ? '<button class="btn soft xs" data-discuss="resume" title="Continue with the same participants and transcript">Resume</button>' : "";
   }
   for (const button of $$("button", box)) button.disabled = pending;
+  const resume = $('[data-discuss="resume"]', box);
+  const hint = d.resume_context && `Resume shares only your conversation with ${d.resume_context} since the interruption.`;
+  if (resume) resume.title = hint || "Continue with the same participants and transcript";
+  if (root.id === "tp-discussion") {
+    if (resume && hint) {
+      // Show what would be shared before allowing a one-click restart.
+      resume.onclick = e => { e.stopPropagation(); $("#tp-discuss-open", root).click(); };
+      resume.textContent = "Resume discussion…";
+    } else if (resume) {
+      resume.onclick = null;
+      resume.textContent = d.state === "paused" ? "Resume" : "Resume discussion";
+    }
+  }
+  const notice = $(".td-resume-note", root);
+  if (notice) notice.textContent = resume && hint ? hint : "";
+}
+
+function discussionPicker(setup = false) {
+  return `<div class="td-uploads"></div>
+    <input type="file" multiple hidden class="td-picker" aria-label="Choose discussion files">
+    <button type="button" class="td-attach ${setup ? "btn ghost sm" : "icon-btn"}" aria-label="Attach files"
+      title="Choose files, paste images or drop files. Copies are saved in Workspace.">${ic("clip")}${setup ? "Attach files" : ""}</button>`;
+}
+
+function clearDiscussionFiles(tid, body) {
+  if (!body.upload_ids) return;
+  const key = body.action === "start" ? "topic/" + tid : body.id;
+  const files = discussionUploads.get(key);
+  if (!files) return;
+  for (const item of files) {
+    item.cancelled = true;
+    if (item.thumb) URL.revokeObjectURL(item.thumb);
+  }
+  files.length = 0;
+  discussionUploads.delete(key);
+  refreshDiscussionFiles(key);
+}
+
+// Drafts may move between the quick dialog and the full page during an upload.
+function refreshDiscussionFiles(key) {
+  for (const box of $$(".td-uploads")) if (box.dataset.draft === key) box.refresh();
+}
+
+function bindDiscussionFiles(form, input, key, changed) {
+  const box = $(".td-uploads", form), picker = $(".td-picker", form), button = $(".td-attach", form);
+  const files = discussionUploads.get(key) || [];
+  const refresh = () => refreshDiscussionFiles(key);
+  box.dataset.draft = key;
+  box.refresh = () => {
+    box.innerHTML = files.map((item,i) => {
+      const name = esc(item.file.name);
+      const status = item.complete ? fmtSize(item.size) : item.error ? "Interrupted"
+        : "Uploading " + Math.floor(item.offset * 100 / Math.max(1, item.size)) + "%";
+      return `<div class="chip">${item.thumb ? `<img class="th" src="${esc(item.thumb)}" alt="">` : `<span class="th">${ic("file")}</span>`}
+        <span class="chip-copy"><span class="nm" title="${name}">${name}</span><span class="chip-source">${status}</span></span>
+        ${item.error ? `<button type="button" data-td-retry="${i}" title="${esc(item.error)}">Retry</button>` : ""}
+        <button type="button" data-td-remove="${i}" aria-label="Remove ${name}">${ic("x")}</button></div>`;
+    }).join("");
+    hydrateIcons(box);
+    changed();
+  };
+  box.onclick = e => {
+    const b = e.target.closest("button");
+    if (!b || b.disabled || input.disabled) return;
+    if (b.hasAttribute("data-td-retry")) {
+      tpUpload(files[+b.dataset.tdRetry], refresh);
+    } else {
+      const [item] = files.splice(+b.dataset.tdRemove, 1);
+      item.cancelled = true;
+      if (item.thumb) URL.revokeObjectURL(item.thumb);
+      if (!files.length) discussionUploads.delete(key);
+    }
+    refresh();
+  };
+  const receive = list => {
+    if (!form.isConnected || input.disabled || !list?.length) return;
+    const error = $(".td-error", form.closest(".td-dialog, #rt-live"));
+    if (files.length + list.length > 8 || list.some(file => file.size > 200 * 1024 * 1024)) {
+      error.textContent = "Choose up to 8 files, 200 MB each.";
+      return;
+    }
+    error.textContent = "";
+    discussionUploads.set(key, files);
+    for (const file of list) {
+      const item = {file, id:chatRequestId(), size:file.size, offset:0, complete:false, thumb:attachmentThumb(file)};
+      files.push(item);
+      tpUpload(item, refresh);
+    }
+    refresh();
+  };
+  button.onclick = () => picker.click();
+  picker.onchange = e => { e.stopPropagation(); receive([...picker.files]); picker.value = ""; };
+  input.onpaste = e => {
+    if (e.clipboardData?.files?.length) { e.preventDefault(); receive([...e.clipboardData.files]); }
+  };
+  // Don't leak a drop in a modal into the regular task composer underneath it.
+  const area = form.closest(".td-dialog, #rt-live");
+  area.ondragover = area.ondrop = e => {
+    if (!e.dataTransfer?.types?.includes("Files")) return;
+    e.preventDefault(); e.stopPropagation();
+    if (e.type === "drop") receive([...e.dataTransfer.files]);
+  };
+  return {
+    refresh: box.refresh,
+    ready() {
+      button.disabled = picker.disabled = input.disabled;
+      for (const b of $$("button", box)) b.disabled = input.disabled;
+      return files.every(item => item.complete);
+    },
+    get count() { return files.length; },
+    payload: () => files.length ? {upload_ids:files.map(item => item.id)} : {}
+  };
+}
+
+function discussionAttachments(files) {
+  if (!files?.length) return "";
+  return `<div class="td-files">${files.map(({name,size,rel}) =>
+    `<button type="button" class="chip" title="${esc(name)}" data-td-file="${esc(rel)}">
+      ${isImg(rel) ? `<img class="th" loading="lazy" src="${esc(freshFileUrl(rel))}" alt="">` : `<span class="th">${ic("file")}</span>`}
+      <span class="chip-copy"><span class="nm">${esc(name)}</span><span class="chip-source">${fmtSize(size)}</span></span>
+    </button>`).join("")}</div>`;
 }
 
 function discussionSetup(dialog, members, submit, room = null) {
@@ -1269,16 +1508,17 @@ function discussionSetup(dialog, members, submit, room = null) {
     && !members.some(m => m.agent === p || p === "agy" && m.agent === "gemini"));
   dialog.innerHTML = `<form>
     <div class="td-top"><h3 id="td-title">${room ? "Set the agenda" : "Start a discussion"}</h3>
-      ${room ? "" : `<a class="btn soft xs" href="#discuss/${encodeURIComponent(TP.id)}">${ic("discuss")}Roundtable</a>`}</div>
+      ${room ? "" : `<a class="btn soft xs" href="#discuss/${encodeURIComponent(TP.id)}">${ic("discuss")}Discuss</a>`}</div>
     <label class="field"><span>Topic</span>
       <textarea name="topic" rows="3" maxlength="1200" required ${room ? "" : "autofocus"} placeholder="What would you like to explore?"></textarea></label>
+    <div class="td-topic-files">${discussionPicker(true)}<small class="muted">Copies are shared via Workspace.</small></div>
     <label class="field"><span>Host</span><select name="host">
-      ${members.map(m => `<option value="${esc(m.id)}">${esc(m.handle)}${m.role ? " · " + esc(m.role) : ""}</option>`).join("")}
+      ${members.map(m => `<option value="${esc(m.id)}">${esc(memberDisplay(m))}</option>`).join("")}
     </select></label>
     <fieldset><legend>Participants</legend>
       <div class="td-roster">${members.map(m => `<label>
         <input type="checkbox" name="member" value="${esc(m.id)}">
-        ${room ? roundtableFace(m) : taskAgentAvatar(m)}<span><b>${esc(m.handle)}</b><small>${esc([m.role, agentInfo(m).label,
+        ${room ? roundtableFace(m) : taskAgentAvatar(m)}<span><b>${memberMarkup(m)}</b><small>${esc([agentInfo(m).label,
           m.model && modelLabel(m.model)].filter(Boolean).join(" · "))}</small></span><small class="td-host">Host</small>
       </label>`).join("")}</div>
     </fieldset>
@@ -1286,7 +1526,8 @@ function discussionSetup(dialog, members, submit, room = null) {
       <select name="invite"><option value="">Use selected agents only</option>${invites.map(p =>
         `<option value="${p}">Invite ${esc(AGENTS[p].label)}</option>`).join("")}</select>
     </label>
-    <div class="td-note"><span class="td-mode"></span>${room?.previous ? " Starting a discussion replaces this task’s previous transcript." : ""}</div>
+    ${discussionEndOption(true)}
+    ${room?.previous ? '<div class="td-note">This starts a new transcript. Previous participants can look up their discussion via MCP.</div>' : ""}
     <div class="td-error" role="alert"></div>
     <menu><button type="button" class="btn ghost">${room ? room.previous ? "Back to transcript" : "Back to task" : "Cancel"}</button>
       <button type="submit" class="btn primary">Start discussion</button></menu>
@@ -1295,10 +1536,13 @@ function discussionSetup(dialog, members, submit, room = null) {
   const inputs = $$('input[name="member"]', form);
   const included = () => inputs.filter(i => i.checked).map(i => i.value);
   const start = $('[type="submit"]', form);
+  const tid = room?.tid || TP.id;
+  const uploads = bindDiscussionFiles(form, fields.topic, "topic/" + tid, sync);
   fields.host.value = host.id;
-  if (room?.draft) {
-    const saved = room.draft;
+  const saved = room?.draft || (uploads.count && discussionSetups.get(tid));
+  if (saved) {
     fields.topic.value = saved.topic;
+    fields.auto_end.checked = saved.auto_end !== false;
     if (members.some(m => m.id === saved.host && m.session === saved.sessions[m.id])) fields.host.value = saved.host;
     for (const input of inputs) {
       const m = members.find(m => m.id === input.value);
@@ -1306,7 +1550,7 @@ function discussionSetup(dialog, members, submit, room = null) {
     }
     if (invites.includes(saved.invite)) fields.invite.value = saved.invite;
   }
-  const snapshot = () => ({host:fields.host.value, topic:fields.topic.value,
+  const snapshot = () => ({host:fields.host.value, topic:fields.topic.value, auto_end:fields.auto_end.checked,
     members:included(), invite:fields.invite.value, sessions:Object.fromEntries(members.map(m => [m.id,m.session]))});
   function sync() {
     for (const input of inputs) {
@@ -1316,17 +1560,23 @@ function discussionSetup(dialog, members, submit, room = null) {
       input.closest("label").classList.toggle("host", isHost);
     }
     const size = included().length + Number(!!fields.invite.value);
-    $(".td-mode",form).textContent = size === 1 ? "The host waits for you after each response."
-      : "Agents keep taking turns in the background until you pause or end the discussion.";
+    $("#td-mode",form).textContent = (size === 1 ? "You take turns with the host. " : "Agents take turns in the background. ")
+      + (fields.auto_end.checked ? "The host can summarize and end when the topic is settled." : "Only you can end the discussion.");
     const over = size > 6;
-    start.disabled = over || !fields.topic.value.trim();
+    if (!room && uploads.count && !fields.topic.disabled) discussionSetups.set(tid, snapshot());
+    start.disabled = !uploads.ready() || over || !fields.topic.value.trim();
     $(".td-error", dialog).textContent = over ? "Choose up to six agents, including the host." : "";
   }
   fields.topic.oninput = form.onchange = () => { sync(); room?.onChange(snapshot()); };
-  sync();
+  uploads.refresh();
   if (room) room.onChange(snapshot());
   else $(".td-top a", form).onclick = () => discussionSetups.set(TP.id, snapshot());
-  $('button[type="button"]', form).onclick = () => room ? room.cancel() : dialog.close();
+  $('menu button[type="button"]', form).onclick = () => {
+    if (room) return room.cancel();
+    clearDiscussionFiles(tid, {action:"start", ...uploads.payload()});
+    discussionSetups.delete(tid);
+    dialog.close();
+  };
   form.onsubmit = async e => {
     e.preventDefault();
     if (start.disabled) return;
@@ -1337,7 +1587,7 @@ function discussionSetup(dialog, members, submit, room = null) {
       return;
     }
     const body = {action:"start", topic:fields.topic.value.trim(), host:fields.host.value, members:ids,
-      rounds:0, invite:fields.invite.value};
+      rounds:0, auto_end:fields.auto_end.checked, invite:fields.invite.value, ...uploads.payload()};
     const controls = Array.from(fields).filter(el => !el.disabled);
     controls.forEach(el => { el.disabled = true; });
     start.textContent = "Starting…";
@@ -1351,19 +1601,23 @@ function discussionSetup(dialog, members, submit, room = null) {
 
 function discussionPanel(dialog, d, submit) {
   dialog.innerHTML = `<header>
-    <div class="td-name"><span class="td-label"></span><h3 id="td-title">${esc(d.topic)}</h3></div>
-    <a class="icon-btn" href="#discuss/${encodeURIComponent(TP.id)}" aria-label="Open roundtable" title="Open roundtable">${ic("expand")}</a>
+    <div class="td-name"><span class="td-label"></span>
+      <h3 id="td-title">${discussionTitleButton(d.topic)}</h3>
+      <div id="rt-topic-full" dir="auto" tabindex="0" hidden></div>${discussionAttachments(d.attachments)}</div>
+    <a class="icon-btn" href="#discuss/${encodeURIComponent(TP.id)}" aria-label="Open Discuss" title="Open Discuss">${ic("expand")}</a>
     <button class="icon-btn" type="button" aria-label="Close discussion">${ic("x")}</button>
   </header>
-  <div class="td-members"><span class="grow"></span><div class="td-controls"></div></div>
+  <div class="td-members"><div class="td-top grow"><span></span>${discussionEndOption()}</div><div class="td-controls"></div></div>
   <div class="td-stream"></div>`;
-  $("header button", dialog).onclick = () => dialog.close();
+  $("header button[aria-label='Close discussion']", dialog).onclick = () => dialog.close();
+  const fit = bindDiscussionTitle(dialog, d.topic);
+  dialog.addEventListener("close", () => fit?.disconnect(), {once:true});
   const stream = bindDiscussionFeed($(".td-stream", dialog), d, submit);
   dialog.update = (current, pending) => {
     $(".td-label", dialog).textContent = discussionLabel(current);
     $(".td-members span", dialog).textContent = current.members.map(m =>
-      m.handle + (m.id === current.host ? " (host)" : "")).join(" · ");
-    discussionControls(dialog, current, pending);
+      memberDisplay(m) + (m.id === current.host ? " (host)" : "")).join(", ");
+    discussionControls(dialog, current, pending, submit);
     stream(current, pending);
   };
 }
@@ -1375,17 +1629,29 @@ function bindDiscussionFeed(dialog, d, submit, face) {
     <button type="button" class="btn soft xs hidden" id="td-new"></button>
   </div>
   <div class="td-note"></div>
+  <div class="td-note td-resume-note"></div>
   <div class="td-error" role="alert"></div>
   <form>
+    ${discussionPicker()}
     <textarea id="tp-discuss-input" maxlength="2000" rows="2" aria-label="Message the discussion" placeholder="Add a point for the next speaker…"></textarea>
     <button type="submit" class="btn primary sm" id="tp-discuss-send">${ic("send")}Send</button>
   </form>`;
   const input = $("#tp-discuss-input", dialog), send = $("#tp-discuss-send", dialog);
+  const container = dialog.closest(".td-dialog, #rt-live");
+  container.addEventListener("click", e => {
+    const b = e.target.closest("[data-td-file]");
+    if (b) openWorkspaceFile(b.dataset.tdFile);
+  });
+  const uploads = bindDiscussionFiles($("form", dialog), input, d.id, sync);
+  function sync() {
+    send.disabled = !uploads.ready() || input.disabled || (!input.value.trim() && !uploads.count);
+  }
   input.value = discussionDrafts.get(d.id) || "";
+  uploads.refresh();
   input.oninput = () => {
     if (input.value) discussionDrafts.set(d.id, input.value);
     else discussionDrafts.delete(d.id);
-    send.disabled = input.disabled || !input.value.trim();
+    sync();
   };
   input.onkeydown = e => {
     if (!e.isComposing && e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
@@ -1394,14 +1660,13 @@ function bindDiscussionFeed(dialog, d, submit, face) {
   };
   $("form", dialog).onsubmit = e => {
     e.preventDefault();
-    if (!send.disabled) submit({action:"message", id:d.id, text:input.value.trim()});
+    if (!send.disabled) submit({action:"message", id:d.id, text:input.value.trim(), ...uploads.payload()});
   };
   const log = $("#tp-discuss-log", dialog), newer = $("#td-new", dialog);
-  let count = 0, unseen = 0;
-  const nearEnd = () => log.scrollHeight - log.clientHeight - log.scrollTop < 36;
+  let count = 0, unseen = 0, roster = "";
   const read = () => { newer.classList.add("hidden"); unseen = 0; };
-  log.onscroll = () => { if (nearEnd()) read(); };
-  newer.onclick = () => { log.scrollTop = log.scrollHeight; read(); };
+  const viewport = watchChatViewport(log, "article", read);
+  newer.onclick = () => { log.scrollTop = log.scrollHeight; viewport.remember(); read(); };
   return (current, pending) => {
     const canSpeak = ["active","paused"].includes(current.state) && !current.finishing;
     $(".td-note", dialog).textContent = current.detail || (current.finishing ? "The host will wrap up the discussion." :
@@ -1409,19 +1674,27 @@ function bindDiscussionFeed(dialog, d, submit, face) {
     input.placeholder = current.phase === "waiting" ? "Reply to the host…" : "Add a point for the next speaker…";
     $("form", dialog).classList.toggle("hidden", !canSpeak);
     input.disabled = !canSpeak || pending;
-    send.disabled = input.disabled || !input.value.trim();
+    sync();
     const messages = current.messages || [];
+    const names = JSON.stringify(current.members.map(m => [m.id, memberDisplay(m)]));
+    if (names !== roster) {
+      roster = names;
+      for (const row of $$("article[data-author]", log))
+        $("div > b", row).textContent = discussionName(current, row.dataset.author);
+    }
     if (messages.length === count) return;
-    const follow = count === 0 || nearEnd();
-    for (const msg of messages.slice(count)) {
+    viewport.resize();
+    const follow = count === 0 || chatAtEnd(log);
+    for (const [offset, msg] of messages.slice(count).entries()) {
       const member = (face ? current.members : TP.members).find(m => m.id === msg.author);
       const time = toSec(msg.ts);
       log.insertAdjacentHTML("beforeend", `<article data-author="${esc(msg.author)}" class="${msg.author === "user" ? "td-user" : ""}">
         <div>${face ? face(member, msg) : member ? taskAgentAvatar(member, "xs") : ic(msg.author === "user" ? "user" : "chat")}
           <b>${esc(discussionName(current, msg.author))}</b>
-          <small>${msg.round ? "Round " + esc(msg.round) : ""}</small>
+          ${msg.context === true ? '<small class="td-context">Shared from chat</small>' : ""}
+          <small title="Discussion message number">#${count + offset + 1}${msg.round ? " · Round " + esc(msg.round) : ""}</small>
           <time>${time ? esc(new Date(time*1000).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"})) : ""}</time>
-        </div><div class="md">${md(msg.text)}</div></article>`);
+        </div><div class="md">${md(msg.text)}</div>${discussionAttachments(msg.attachments)}</article>`);
     }
     if (follow) { log.scrollTop = log.scrollHeight; read(); }
     else {
@@ -1430,6 +1703,7 @@ function bindDiscussionFeed(dialog, d, submit, face) {
       newer.classList.remove("hidden");
     }
     count = messages.length;
+    viewport.remember();
   };
 }
 
@@ -1450,10 +1724,10 @@ function mountDiscussion() {
     } else if (!usable || live) close();
     if (!d) return;
     strip.dataset.state = d.state;
-    open.title = d.topic;
+    open.title = discussionTopicTitle(d.topic);
     $(".td-open-hint", open).textContent = live ? "Join" : "View";
     $(".td-label", open).textContent = discussionLabel(d);
-    $("b", open).textContent = d.topic;
+    $("b", open).textContent = open.title;
     discussionControls(strip, d, pending);
     dialog?.update?.(d, pending);
   }
@@ -1468,6 +1742,7 @@ function mountDiscussion() {
     update(data);
     try {
       const result = await post(`/api/tasks/${encodeURIComponent(tid)}/discussion`, body);
+      clearDiscussionFiles(tid, body);
       if (body.action === "message") {
         discussionDrafts.delete(body.id);
         if (current() && dialog?.dataset.discussion === body.id) $("#tp-discuss-input", dialog).value = "";
@@ -1515,12 +1790,22 @@ function mountDiscussion() {
   }
   start.onclick = () => show(true);
   open.onclick = () => show(false);
-  return {update, close};
+  return {update, close, get view() { return data; }};
 }
 
-function renderCollaboration({exchanges = [], claims = [], conflicts = [], warning = ""} = {}) {
+// Only annotate a recorded address when its task member ID still owns it.
+function exchangeRoute(x, reply) {
+  const name = (address, id) => {
+    const m = id && TP.members.find(m => m.id === id && m.handle === address);
+    return m ? memberDisplay(m) : address;
+  };
+  const from = name(x.from, x.sender_id), to = name(x.to, x.recipient_id);
+  return reply ? `${to} → ${from}` : `${from} → ${to}`;
+}
+function renderCollaboration({exchanges = [], flow_exchanges, claims = [], conflicts = [], warning = ""} = {}) {
   const box = $("#tp-relay"), tid = TP.id;
-  const sig = JSON.stringify([exchanges, claims, conflicts, warning]);
+  TP.exchanges = new Map((flow_exchanges || exchanges).map(x => [x.id, x]));
+  const sig = JSON.stringify([exchanges, claims, conflicts, warning, TP.members.map(m => [m.id,m.handle,m.role])]);
   if (box._sig === sig) return;
   box._sig = sig;
   const review = box._review;
@@ -1536,8 +1821,7 @@ function renderCollaboration({exchanges = [], claims = [], conflicts = [], warni
   const count = (n, noun) => n + " " + noun + (n === 1 ? "" : "s");
   const files = claims.reduce((n, c) => n + c.paths.length, 0);
   const overlaps = new Set(conflicts.flatMap(c => c.paths)).size;
-  const direction = x => x.direction === "reply" || ["queued", "delivering", "confirming", "delivered"].includes(x.status)
-    ? `${x.to} → ${x.from}` : `${x.from} → ${x.to}`;
+  const direction = x => exchangeRoute(x, x.direction === "reply" || ["queued", "delivering", "confirming", "delivered"].includes(x.status));
   const label = x => x.direction === "reply" && x.status === "blocked" ? "Reply blocked"
     : x.direction === "question" && x.status === "blocked" ? "Question blocked"
     : TP_EXCHANGE_STATUS[x.status] || x.status;
@@ -1545,16 +1829,19 @@ function renderCollaboration({exchanges = [], claims = [], conflicts = [], warni
     const n = live.filter(x => x.status === status).length;
     return n && format(n);
   });
+  const recent = (exchanges.length >= 25 ? "Latest " : "") + count(exchanges.length, "agent exchange");
   const title = [
     warning, overlaps && count(overlaps, "file conflict"),
     live.length === 1 && !warning && !overlaps && !issues.length && !files && direction(live[0]),
     ...progress,
     issues.length && count(issues.length, "delivery issue"),
     files && count(files, "file") + " reserved",
-  ].filter(Boolean).join(" · ") || count(exchanges.length, "agent exchange");
+  ].filter(Boolean).join(" · ") || recent;
   const warn = !!(warning || conflicts.length || issues.length);
   box.classList.toggle("warning", warn);
   box.classList.toggle("active", !!live.length);
+  box.classList.toggle("reserved", !!files);
+  $("#tp-activity span").textContent = exchanges.length && !warn && !live.length && !files ? recent : "";
   $("summary span", box).innerHTML = ic(warn ? "alert" : live.length ? "clock" : "handoff") + esc(title);
 
   const time = sec => sec && new Date(sec * 1000).toLocaleTimeString([], {hour:"2-digit", minute:"2-digit"});
@@ -1646,27 +1933,55 @@ function updateTaskLive(chat, inRender = false) {
     const page = TP.pages.get(m.id);
     if (m.agent !== "agy" || m.isolation_id || !page) continue;
     const row = rows.find(el => el.dataset.liveMember === m.id);
-    const hasWork = updateGeminiWork(chat, page.gemini_work, m, Boolean(row));
-    if (row) updateLiveTurn(row, page, page.messages?.at(-1), hasWork);
+    const work = updateGeminiWork(chat, page.gemini_work, m, Boolean(row));
+    if (row) updateLiveTurn(row, page, page.messages?.at(-1), work);
   }
   if (restore) restore();
 }
 
 // A rolling 80-message page can otherwise remove the message being read.
-// Keep the overlapping prefix only while the reader is away from the end.
+// Explicitly loaded history stays available in the flow until the task is closed.
 function taskReadingPage(prior, page) {
-  if (!prior || page.saved || prior.saved || prior.taskSession !== page.taskSession || prior.taskNode !== page.taskNode
+  if (!prior || page.saved !== prior.saved || prior.taskSession !== page.taskSession || prior.taskNode !== page.taskNode
       || prior.session?.id !== page.session?.id || prior.session?.conversation !== page.session?.conversation
       || prior.session?.conversation_id !== page.session?.conversation_id
       || prior.transcript !== page.transcript || prior.messages_revision !== page.messages_revision
       || !prior.messages?.length || !page.messages?.length || page.first <= prior.first
-      || page.first > prior.total || page.total < prior.total || chatAtEnd($("#tp-chat"))) return page;
+      || page.first > prior.total || page.total < prior.total) return page;
   const count = page.first - prior.first;
   if (!Number.isSafeInteger(count) || count > prior.messages.length) return page;
   const previous = prior.messages[count];
   if (previous && (previous.ts !== page.messages[0].ts || previous.text !== page.messages[0].text)) return page;
-  return {...page, first:prior.first, messages:prior.messages.slice(0, count).concat(page.messages),
-    gemini_work:mergeGeminiWork(prior.gemini_work, page, prior.first)};
+  let start = 0;
+  if (!page.saved && !prior.flowExpanded && chatAtEnd($("#tp-chat"))) {
+    // Do not reset a running counter each time a long tool block crosses
+    // the 80-record page boundary. Keep only its contiguous loaded prefix.
+    start = count;
+    if (page.messages[0].role === "tool") {
+      while (start && count-start < 5000 && prior.messages[start-1].role === "tool") --start;
+      // Keep the text boundary too. It separates other agents' calls even
+      // when none of them have emitted a new message themselves.
+      if (start && prior.messages[start-1].role !== "tool") --start;
+    }
+    if (start === count) return page;
+  }
+  const first = prior.first + start;
+  return {...page, first, flowExpanded:prior.flowExpanded, messages:prior.messages.slice(start, count).concat(page.messages),
+    gemini_work:mergeGeminiWork(prior.gemini_work, page, first)};
+}
+// Paint replies in small batches when peers are slow. The final paint covers
+// anything still queued once all members have responded.
+function taskPartialPaint(current) {
+  let timer = 0;
+  return {
+    request() {
+      if (!timer) timer = setTimeout(() => {
+        timer = 0;
+        if (current()) renderTimeline();
+      }, 80);
+    },
+    cancel() { clearTimeout(timer); }
+  };
 }
 // Between roster polls, ask only working Gemini members for the tail. Don't let
 // partial reads change permissions, the composer, approval prompts or saved pages.
@@ -1676,6 +1991,7 @@ function scheduleTaskLive(current) {
     if (document.hidden || !current()) return;
     const controller = TP.liveReads = new AbortController();
     const active = () => !controller.signal.aborted && current() && !document.hidden;
+    const partial = taskPartialPaint(active);
     let rebuild = false;
     await Promise.all(TP.members.filter(taskLiveMember).map(async m => {
       const prior = TP.pages.get(m.id);
@@ -1696,16 +2012,47 @@ function scheduleTaskLive(current) {
         const first = next.total - messages.length;
         TP.pages.set(m.id, {...prior, state:next.state, draft:next.draft, activity:next.activity,
           messages, total:next.total, first, gemini_work:mergeGeminiWork(prior.gemini_work, next, first)});
-        if (next.messages.length || next.state !== "busy") rebuild = true;
+        if (next.messages.length || next.state !== "busy") {
+          rebuild = true;
+          partial.request();
+        }
       } catch {
         if (valid()) { TP.readErrors.add(m.id); rebuild = true; }
       }
     }));
+    partial.cancel();
     if (!active()) return;
     if (rebuild) renderTimeline();
     else updateTaskLive($("#tp-chat"));
     scheduleTaskLive(current);
   }, 750);
+}
+// Hub changes (including unrelated MCP calls) may arrive faster than one roster read.
+// Finish the current pass and catch up once. Explicit actions can still supersede it.
+function requestTaskPoll() {
+  if (TP.pollBatch) { TP.pollBatch.again = true; return; }
+  return pollTaskPage();
+}
+// Always recheck the roster. Reuse a scoped read only for the same verified idle
+// participant, and only briefly: display metadata can change outside the log.
+function taskIdleStamp(m, data) {
+  const task = tpTask(), d = data.discussion?.current;
+  if (!task || task.phase || TP.sending || m.state !== "idle" || m.delivery || m.isolation_id
+      || m.kind !== "tmux" || !m.readable || !/^[a-f0-9]{24}$/.test(m.transcript_revision)
+      || (discussionLive(d) && d.members?.some(x => x.id === m.id))) return "";
+  const exchanges = data.collaboration?.flow_exchanges || data.collaboration?.exchanges || [];
+  const related = exchanges.filter(x => !x.sender_id || !x.recipient_id || x.sender_id === m.id || x.recipient_id === m.id);
+  if (related.some(x => TP_EXCHANGE_ACTIVE.has(x.status))) return "";
+  return JSON.stringify([task.id, task.status, task.context_sharing, m.node, m.session, m.id, m.agent,
+    m.transcript_revision, related[0]?.id, related[0]?.status]);
+}
+function taskIdlePage(page, m, stamp) {
+  const age = Date.now() - page?.checkedAt;
+  return stamp && page?.idleStamp === stamp && age >= 0 && age < 15000 && !TP.readErrors.has(m.id)
+    && !page.saved && page.state === "idle" && !page.activity && !page.draft && !page.question && !page.file_picker
+    && page.taskSession === m.session && page.taskNode === m.node && page.session?.id === m.session
+    && page.session?.kind === m.kind && page.session?.agent === m.agent && page.transcript && Array.isArray(page.messages)
+    && Number.isSafeInteger(page.first) && page.first >= 0 && page.first + page.messages.length === page.total;
 }
 async function pollTaskPage() {
   clearTimeout(TP.timer);
@@ -1715,29 +2062,46 @@ async function pollTaskPage() {
   // A restart response or a newer poll must win over delayed pre-restart rosters and session pages.
   const revision = ++TP.pollRevision;
   const current = () => TP.id === id && TP.pollRevision === revision;
+  TP.pollBatch?.controller.abort();
+  const batch = TP.pollBatch = {controller:new AbortController(), again:false};
+  const opts = {signal:batch.controller.signal, cache:"no-store"};
+  const timeout = setTimeout(() => batch.controller.abort(), 15000);
+  const partial = taskPartialPaint(current);
   try {
     const updateLaunch = TP.launch?.receive();
-    const data = await api(`/api/tasks/${encodeURIComponent(id)}/chats`);
+    const view = TP.discussion?.view, topic = view?.current;
+    const since = topic?.updated ? "?discussion_since=" + encodeURIComponent([topic.id, topic.updated, Number(view.enabled)].join(".")) : "";
+    const data = await api(`/api/tasks/${encodeURIComponent(id)}/chats` + since, opts);
     if (!current()) return;
+    if (data.discussion?.unchanged) data.discussion = TP.discussion?.view;
     setPageMembers(data.participants || []);
     updateLaunch?.(data);
     TP.discussion?.update(data.discussion);
     renderCollaboration(data.collaboration || {});
+    TP.flow?.receive(data);
     if (links === TP.links) updateTaskLinks(data.linked_chats || []);
     const openMember = $("#tp .tp-member[open]");
     if (openMember) memberReloads.get(openMember)?.();
     else renderMembers();
     const errors = new Set();
-    await Promise.all(TP.members.filter(m => tpUsable(m) || tpSaved(m)).map(async (m) => {
+    await Promise.all(TP.members.map(async (m) => {
       try {
         const saved = tpSaved(m), prior = TP.pages.get(m.id);
-        // An offline transcript is a snapshot. Keep the older pages the user loaded.
-        if (saved && prior?.saved && prior.taskSession === m.session && prior.messages?.length) return;
+        const idleStamp = saved ? "" : taskIdleStamp(m, data);
+        if (taskIdlePage(prior, m, idleStamp)) return;
+        if (prior) prior.idleStamp = "";
+        if (!tpUsable(m) && !saved) return;
+        // A final reply can reach the transcript after its terminal has disconnected.
+        if (saved && prior?.saved && prior.taskSession === m.session && prior.messages?.length
+            && Date.now() - prior.checkedAt < 15000 && !TP.readErrors.has(m.id)) return;
         // The screen too while the agent waits for an answer: the question is only on its terminal.
         const terminalOnly = !saved && !m.readable && m.agent !== "agy";
-        const page = await api(tpReadUrl(m, terminalOnly ? "limit=1" : "limit=80", terminalOnly || m.state === "attention"));
+        const page = await api(tpReadUrl(m, terminalOnly ? "limit=1" : "limit=80", terminalOnly || m.state === "attention"), opts);
+        if (!current()) return;
         if (saved && !Array.isArray(page.messages)) { errors.add(m.id); return; }
-        if (current()) TP.pages.set(m.id, taskReadingPage(prior, {...page, saved, taskSession:m.session, taskNode:m.node}));
+        TP.pages.set(m.id, taskReadingPage(TP.pages.get(m.id), {...page, saved, idleStamp, checkedAt:Date.now(), taskSession:m.session, taskNode:m.node}));
+        TP.readErrors.delete(m.id);
+        partial.request();
       } catch { errors.add(m.id); } // Keep any verified messages during transient read failures.
     }));
     if (current()) {
@@ -1746,12 +2110,19 @@ async function pollTaskPage() {
     }
   } catch (e) {
     if (current()) {
+      for (const page of TP.pages.values()) page.idleStamp = "";
       for (const m of TP.members.filter(taskLiveMember)) TP.readErrors.add(m.id);
       renderTimeline();
       $("#tp-hint").textContent = e.message;
     }
+  } finally {
+    clearTimeout(timeout);
+    partial.cancel();
+    if (current()) {
+      TP.pollBatch = null;
+      TP.timer = setTimeout(requestTaskPoll, batch.again ? 0 : TP_POLL_MS);
+    }
   }
-  if (current()) TP.timer = setTimeout(pollTaskPage, TP_POLL_MS);
 }
 
 async function earlierSaved(m, button) {
@@ -1785,29 +2156,30 @@ function renderTimeline(earlier = false) {
       if (m.agent !== "agy" && page.screen && m.state !== "attention") screens.push({ m, screen: page.screen });
       return;
     }
-    (page.messages || []).forEach((msg, i) => merged.push({ ...msg, text: msg.role === "user" ? tpUserText(msg.text) : msg.text,
+    (page.messages || []).forEach((msg, i) => merged.push({ ...msg, text: tpMessageBody(msg),
       relayLabel: msg.role === "user" && tpRelayLabel(msg.text), taskParticipant: m,
       taskIndex:(page.first || 0) + i, taskKey: `${m.id}:${(page.first || 0) + i}`, _t: taskTimelineTime(msg.ts) ?? 0, _o: order, _i: i }));
   });
   merged.sort((a, b) => a._t - b._t || a._o - b._o || a._i - b._i);
+  TP.flow?.update();
   const busy = TP.members.filter((m) => m.state === "busy" && !TP.readErrors.has(m.id)), asking = TP.members.filter((m) => m.state === "attention");
-  const sig = JSON.stringify([TP.members.map(m => [m.id, m.node, m.session, m.handle, m.role, m.state, m.history_available,
-                                m.resume_available, pendingTaskRestart(m), TP.readErrors.has(m.id), TP.pages.get(m.id)?.first,
-                                TP.pages.get(m.id)?.messages_revision, taskLiveMember(m)]),
-                              merged.map((x) => [x.taskKey, x.text.length, x.relayLabel]), screens.map((s) => s.screen.length),
+  const sig = JSON.stringify([TP.members.map(m => [m.id, m.node, m.session, m.handle, m.role, m.agent, m.label, m.readable, m.state, m.history_available,
+                                m.sleeping, m.resume_available, pendingTaskRestart(m), TP.readErrors.has(m.id), TP.pages.get(m.id)?.first,
+                                TP.pages.get(m.id)?.saved, TP.pages.get(m.id)?.messages_revision, taskLiveMember(m)]),
+                              merged.map(x => [x.taskKey, x.role, x.phase, x.text, x.relayLabel, x.relay_guidance, x.ts, x.chat_images]),
+                              screens.map(s => [s.m.id, s.screen]),
                               busy.map((m) => m.id), asking.map((m) => [m.id, TP.pages.get(m.id)?.state, TP.pages.get(m.id)?.screen_hash, TP.pages.get(m.id)?.screen || ""])]);
   if (sig === TP.sig) return updateTaskLive(chat);
-  TP.sig = sig;
   const restore = preserveChat(chat, TP.pages, earlier);
   let html = merged.length || screens.length ? renderMessages(merged, "idle", TP.members[0], false, null, 0, false,
     member => chatFileDir(TP.pages.get(member.id)?.session || taskMemberSession(member), tpTask(), member.node)) : "";
   const older = TP.members.filter(m => tpSaved(m) && TP.pages.get(m.id)?.saved && TP.pages.get(m.id)?.first > 0);
-  if (older.length) html = older.map(m => `<div><button class="btn ghost xs" data-tp-older="${esc(m.id)}">Load earlier messages · ${esc(m.handle)}</button></div>`).join("") + html;
+  if (older.length) html = older.map(m => `<div><button class="btn ghost xs" data-tp-older="${esc(m.id)}">Load earlier messages · ${esc(memberDisplay(m))}</button></div>`).join("") + html;
   html += screens.map(({ m, screen }) => `<div class="turn assistant">${taskAgentAvatar(m)}<div class="body">
-    <div class="msg-agent-name">${esc(m.handle)} <small class="muted">terminal screen</small></div>
+    <div class="msg-agent-name">${memberMarkup(m)} <small class="muted">terminal screen</small></div>
     <pre class="tp-screen">${esc(screen.split("\n").filter((l) => l.trim()).slice(-14).join("\n"))}</pre></div></div>`).join("");
   html += busy.map((m) => taskLiveMember(m) ? liveTurn(taskAgentAvatar(m), m)
-    : `<div class="typing">${taskAgentAvatar(m)}<span class="dots"><span></span><span></span><span></span></span>${esc(m.handle)} is working…</div>`).join("");
+    : `<div class="typing">${taskAgentAvatar(m)}<span class="dots"><span></span><span></span><span></span></span>${memberMarkup(m)} is working…</div>`).join("");
   html += asking.map(m => {
     const page = TP.pages.get(m.id);
     if (!TP.readErrors.has(m.id) && page?.taskNode === m.node && page.taskSession === m.session) {
@@ -1819,21 +2191,29 @@ function renderTimeline(earlier = false) {
   for (const m of TP.members) {
     const error = TP.readErrors.has(m.id);
     if (tpUsable(m) && !error) continue;
+    if (tpSleeping(m) && !error && !pendingTaskRestart(m) && m.state !== "starting") {
+      const wake = m.resume_available === true ? `<button type="button" class="btn ghost xs" data-tp-wake="${esc(m.id)}"
+        aria-label="Wake ${esc(memberDisplay(m))}">Wake</button>` : "";
+      html += `<div class="typing" role="status">${taskAgentAvatar(m, "sm")}<span>${memberMarkup(m)} · Sleeping</span>${wake}</div>`;
+      continue;
+    }
     const detail = error ? "Could not load messages. Retrying…"
       : pendingTaskRestart(m) || m.state === "starting" ? "Connecting…"
       : tpSaved(m) ? "Disconnected · Read only" : "Chat unavailable";
     const hint = !m.isolation_id && m.resume_available === true ? " Choose Resume chat from the agent’s menu." : "";
-    html += `<div class="tp-ask" role="status">${ic("clock")}<span><b>${esc(m.handle)}</b> · ${detail}${hint}</span></div>`;
+    html += `<div class="tp-ask" role="status">${ic("clock")}<span><b>${memberMarkup(m)}</b> · ${detail}${hint}</span></div>`;
   }
-  chat.innerHTML = html || tpEmpty();
+  paintTaskRows(chat, html || tpEmpty());
   updateTaskLive(chat, true);
   bindGeminiQuestions(chat);
   hydrateIcons(chat);
   $$("[data-tp-older]", chat).forEach((b, i) => (b.onclick = () => earlierSaved(older[i], b)));
+  $$("[data-tp-wake]", chat).forEach(b => b.onclick = () => changeTaskSession(b.dataset.tpWake, b, "resume"));
   $$("[data-tp-key]", chat).forEach((b) => (b.onclick = () => tpKey(b.dataset.tpMember, b.dataset.tpKey, b)));
   const add = $("#tp-empty-add", chat);
   if (add) add.onclick = () => openAddMember();
   restore();
+  TP.sig = sig;
 }
 
 /* Approval cards keep unrecognized prompts in the terminal. */
@@ -1940,13 +2320,15 @@ function tpApproval(screen, agent) {
 
 function tpApprovalFor(m) {
   const page = TP.pages.get(m.id);
-  if (m.kind !== "tmux" || m.state !== "attention" || page?.state !== "attention" || page.saved
+  if (m.kind !== "tmux" || m.state !== "attention" || page?.state !== "attention" || page.saved || page.file_picker
       || page.taskSession !== m.session || page.taskNode !== m.node || TP.readErrors.has(m.id)
       || !page.screen || !/^[0-9a-f]{12}$/.test(page.screen_hash)) return null;
   return tpApproval(page.screen, m.agent);
 }
 
 function tpAskCard(m, screen) {
+  // A transient or unrecognized CLI panel can include the end of a relay draft.
+  screen = screen.replace(/task:T-\d+:@?[\p{L}\p{N}_-]+:[a-f0-9]{28,40}\b/gu, "[task address]");
   const request = tpApprovalFor(m), hash = TP.pages.get(m.id)?.screen_hash;
   const route = tpUrl(m).replace("?", "/keys?");
   const sent = tpSentKeys.get(route);
@@ -1962,7 +2344,7 @@ function tpAskCard(m, screen) {
           ${option(rule, rule.label || "Allow and remember")}</div>`).join("")}</details>` : ""}`;
   const preview = request ? request.details : screen.split("\n").filter(s => s.trim()).slice(-5).join("\n");
   return `<section class="tp-approval" data-route="${esc(route)}" data-hash="${esc(hash)}">
-    <div class="tp-ask-head">${taskAgentAvatar(m)}<strong>${esc(m.handle)}</strong>
+    <div class="tp-ask-head">${taskAgentAvatar(m)}<strong>${memberMarkup(m)}</strong>
       <span>${request ? "Approval needed" : "Input needed"}</span>
       <a href="${sessHash(m.node, m.session, TP.id, m.id)}&amp;tab=screen">${ic("terminal")} Terminal</a>
     </div>
@@ -2005,14 +2387,24 @@ async function tpKey(memberId, keyName, button) {
   }
 }
 
-const TP_DISCUSS_HEADER = /^\[AIHub discussion d[a-f0-9]{12}-(\d+) · (T-\d+) · (@[^\s\]]+)\]\r?\n([^\r\n]*)/;
-const TP_RELAY_HEADER = /^\[AIHub (question|reply) [\w-]+ · (T-\d+) · (@[^\s\]]+) → (@[^\s\]]+)\]\r?\n/;
+const TP_DISCUSS_HEADER = /^\[AIHub discussion d[a-f0-9]{12}-(\d+) · (T-\d+) · @?([^@\s\]]+)\]\r?\n([^\r\n]*)/;
+const TP_RELAY_HEADER = /^\[AIHub (question|reply) [\w-]+ · (T-\d+) · (@?)([^@\s\]]+) → \3([^@\s\]]+)\]\r?\n/;
 function tpRelayLabel(text) {
   const turn = TP_DISCUSS_HEADER.exec(text);
-  if (turn) return (turn[2] === TP.id ? "" : turn[2] + " · ") + `Discussion · Turn ${turn[1]} · ${turn[3]}`;
+  if (turn) return (turn[2] === TP.id ? "" : turn[2] + " · ") + `Discussion · Turn ${turn[1]} · @${turn[3]}`;
   const m = TP_RELAY_HEADER.exec(text);
   if (!m) return "";
-  return (m[2] === TP.id ? "" : m[2] + " · ") + (m[1] === "question" ? "Question" : "Reply") + ` · ${m[3]} → ${m[4]}`;
+  const reply = m[1] === "reply", record = m[2] === TP.id && TP.exchanges?.get(text.split(" ",3)[2]);
+  const verified = record && (reply ? record.to : record.from) === "@" + m[4] && (reply ? record.from : record.to) === "@" + m[5];
+  const route = verified ? exchangeRoute(record, reply) : `@${m[4]} → @${m[5]}`;
+  return (m[2] === TP.id ? "" : m[2] + " · ") + (reply ? "Reply" : "Question") + " · " + route;
+}
+
+function tpMessageBody({role, text}) {
+  if (role === "user") return tpUserText(text);
+  if (role !== "assistant" || !text) return text;
+  const end = /\r?\n\[AIHub discussion end d[a-f0-9]{12}-\d+\](?:\r?\n)*$/.exec(text);
+  return end && text.slice(0, end.index).trimEnd() || text;
 }
 
 function tpUserText(text) {
@@ -2039,13 +2431,18 @@ function tpEmpty() {
 }
 
 /* ---------- composer: @mentions ---------- */
+function taskDefaultRecipient(tid) {
+  const saved = LS.get("aihub.tp-target:" + tid, "");
+  return saved === "all" ? "" : saved;
+}
 function setTarget(id, render = true) {
   TP.draft.recipient = null;
   TP.target = id;
-  if (!tpLead()) LS.set("aihub.tp-target:" + TP.id, id);
+  if (!tpLead() && id !== "all") LS.set("aihub.tp-target:" + TP.id, id);
   if (render) renderComposer();
 }
 function currentTarget() {
+  if (TP.draft?.invalidAddress) return null;
   const recipient = TP.draft?.recipient;
   if (recipient?.id === "all" || (!recipient && TP.target === "all")) return "all";
   if (recipient) return TP.members.find(m => m.id === recipient.id &&
@@ -2058,10 +2455,42 @@ function followupModesForTask(m) {
 }
 
 const isolatedRecipient = target => target === "all" ? TP.members.some(m => m.isolation_id) : !!target?.isolation_id;
-const tpAddress = value => value.match(/^\s*(@[\p{L}\p{N}_-]+)\s+/u)?.[1].toLowerCase();
+// The recipient prefix and a side command must consume the same separator.
+const tpRecipientPrefix = value => /^\s*([@＠][\p{L}\p{N}_-]+)(?:[,，、:：;；!?！？。]|\.(?=\s|$)|(?=\s|$))\s*/u.exec(value);
+const tpAddress = value => tpRecipientPrefix(value)?.[1].replace("＠","@").toLowerCase();
 function tpMessageText(value, target) {
   const handle = target === "all" ? "@all" : target?.handle;
-  return (handle && tpAddress(value) === handle ? value.trimStart().slice(handle.length) : value).trim();
+  return (handle && tpAddress(value) === handle ? value.slice(tpRecipientPrefix(value)[0].length) : value).trim();
+}
+const tpIdleTargets = () => TP.members.filter(m => m.state === "idle" && !m.delivery);
+
+// The autocomplete closes when the cursor moves beyond the first word. A
+// pasted typo still needs an explicit, single-recipient correction path.
+function renderRecipientChoices(draft) {
+  const box = $("#tp-candidates");
+  box.hidden = !draft.invalidAddress || !TP.members.length;
+  if (box.hidden) return;
+  const key = JSON.stringify(TP.members.map(m => [m.id,m.handle,m.role,m.node,m.session,m.agent]));
+  if (box._key === key) return;
+  box._key = key;
+  box.innerHTML = TP.members.map(m =>
+    `<button type="button" class="btn ghost xs" data-recipient="${esc(m.id)}"><span>${memberMarkup(m)}</span>
+       <small>${esc([memberTerminal(m),m.node].filter(Boolean).join(" · "))}</small></button>`).join("");
+  box.onclick = e => {
+    const id = e.target.closest("[data-recipient]")?.dataset.recipient;
+    const m = TP.members.find(x => x.id === id);
+    if (!m || !box.isConnected || TP.draft !== draft || !draft.invalidAddress || draft.sending) return;
+    const input = $("#tp-input");
+    const prefix = tpRecipientPrefix(input.value) || /^\s*[@＠][^\s,，、:：;；!?！？。]*[,，、:：;；!?！？。]?\s*/u.exec(input.value);
+    if (!prefix) return;
+    // Pin by ID. Never promote a second mention in the body to an address.
+    const body = input.value.slice(prefix[0].length);
+    input.value = /^\s*[@＠]/.test(body) ? m.handle + " " + body : body;
+    setTarget(id);
+    autoGrow(input);
+    renderSuggestions();
+    input.focus();
+  };
 }
 
 function renderComposer() {
@@ -2071,15 +2500,26 @@ function renderComposer() {
   // Resolve pasted/typed mentions before checking availability or attachment support.
   // A roster refresh must never rebind an existing draft, even if a handle is reused.
   const value = $("#tp-input").value, address = tpAddress(value);
-  if (address && (!draft.recipient || address !== tpAddress(draft.text))) {
-    const hit = address === "@all" ? "all" : TP.members.find(m => m.handle === address)?.id;
-    if (hit) setTarget(hit, false);
-  }
+  const addressed = /^\s*[@＠]/.test(value);
+  const matches = address ? TP.members.filter(m => m.handle === address) : [];
+  const hit = address === "@all" ? (!matches.length && "all") : matches.length === 1 && matches[0].id;
+  if (hit && (!draft.recipient || address !== tpAddress(draft.text))) setTarget(hit, false);
+  if (!hit && draft.recipient?.id === "all" && (tpAddress(draft.text) === "@all" || addressed))
+    setTarget(tpLead()?.id || taskDefaultRecipient(TP.id), false);
+  draft.invalidAddress = addressed && (!hit || (draft.recipient && hit !== draft.recipient.id));
+  renderRecipientChoices(draft);
   draft.text = value;
-  if (!draft.text && !draft.files.length && !draft.sending) {
-    // Sending or discarding a draft ends the override. A freshly picked chip has no draft yet.
-    if (draft.recipient && tpLead()) TP.target = tpLead().id;
-    draft.recipient = null;
+  if (draft.text || draft.files.length) {
+    if (draft.recipient?.guiding) delete draft.recipient.guiding;
+  } else if (!draft.sending) {
+    // Keep successive corrections on the same live terminal, including short reservations.
+    // Sending a regular message or discarding a draft still restores the lead.
+    const guided = draft.recipient?.guiding && currentTarget();
+    if (!guided || guided.session !== draft.recipient.session || !(tpBusy(guided) || guided.state === "reserved")) {
+      if (draft.recipient && tpLead()) TP.target = tpLead().id;
+      else if (draft.recipient?.id === "all") TP.target = taskDefaultRecipient(TP.id);
+      draft.recipient = null;
+    }
   }
   const target = currentTarget();
   const isolated = isolatedRecipient(target);
@@ -2102,10 +2542,20 @@ function renderComposer() {
   if ((draft.text || draft.files.length) && target && !draft.recipient) {
     draft.recipient = target === "all" ? {id:"all"} : {id:target.id, node:target.node, session:target.session};
   }
+  const audience = target === "all" ? tpIdleTargets() : [];
+  const list = $("#tp-broadcast-targets");
+  list.hidden = target !== "all" || !!draft.batch;
+  list.dataset.recipients = JSON.stringify(audience.map(m => [m.id,m.handle,m.node,m.session]));
+  list.textContent = list.hidden ? "" : audience.length
+    ? `To ${audience.length} idle · ${audience.map(m => m.handle).join(", ")}` : "No idle recipients";
+  renderBroadcast(draft);
+  const duplicate = target?.handle && TP.members.some(m=>m.id !== target.id && m.handle === target.handle);
+  const identity = [target?.role, duplicate && memberTerminal(target), duplicate && target.node].filter(Boolean).join(" · ");
   to.innerHTML = target === "all" ? `<span class="tp-chip">${ic("layers")}@all</span>`
-    : target ? `<span class="tp-chip">${taskAgentAvatar(target, "xs")}${esc(target.handle)}${target.role ? `<small class="member-role">${esc(target.role)}</small>` : ""}${target.lead ? "<small>Lead</small>" : ""}</span>` : "";
+    : target ? `<span class="tp-chip">${taskAgentAvatar(target, "xs")}${esc(target.handle)}${identity ? `<span aria-hidden="true">·</span><small class="member-role">${esc(identity)}</small>` : ""}${target.lead ? "<small>Lead</small>" : ""}</span>` : "";
   to.title = "Type @ at the start of a message to choose who gets it";
   const text = tpMessageText(value, target);
+  TP.btw?.refresh();
   const claude = target?.agent === "claude" && modes.length;
   const key = target?.id && "task:" + TP.id + ":" + target.id;
   const {selected, held} = followupChoice(picker, key, modes, Boolean(text || TP.files.length), target?.state === "idle", TP.sending);
@@ -2115,29 +2565,41 @@ function renderComposer() {
   if (picker.value !== selected) picker.value = selected;
   picker.classList.toggle("hidden", !modes.length);
   picker.disabled = TP.sending || (!held && modes.length < 2);
-  const blocked = target === "all" ? !TP.members.some(m => m.state === "idle" && !m.delivery)
+  const blocked = target === "all" ? !!draft.batch || !audience.length
     : held || target && (target.delivery?.state === "pending" || (target.state !== "idle" && !modes.length));
   const files = TP.files.map(item => item.file);
   const restricted = originalMismatch(files, session) ? originalRecipientHint
     : modes.length ? followupIssue(text, false, target, files, isolated)
     : isolated && TP.files.length ? "Remove files to message an isolated agent" : "";
   const next = picker.value === "queue";
-  const action = !modes.length ? "Send" : claude ? "Queue guidance for Claude" : next ? "Queue for the next turn" : "Steer the current turn";
+  const action = target === "all" ? `Send to ${audience.length} idle agent${audience.length === 1 ? "" : "s"}`
+    : !modes.length ? "Send" : claude ? "Queue guidance for Claude" : next ? "Queue for the next turn" : "Steer the current turn";
+  if (target === "all") $("#tp-send").dataset.count = audience.length;
+  else delete $("#tp-send").dataset.count;
   $("#tp-send").title = action;
   $("#tp-send").setAttribute("aria-label", action);
   const uploading = TP.files.some((f) => !f.complete);
   $("#tp-send").disabled = TP.sending || picking || (!text && !TP.files.length) || uploading || !target || blocked || restricted;
-  const missing = !target && !!draft.recipient && TP.members.length > 0;
+  const missing = draft.invalidAddress || (!target && !!draft.recipient && TP.members.length > 0);
   $("#tp-hint").classList.toggle("recipient-missing", missing);
   $("#tp-hint").textContent = TP.sending ? "Sending…" : picking ? "Checking local files…" : uploading ? "Uploading files…" : !TP.members.length ? "Add an agent first"
+    : draft.invalidAddress ? "Check the recipient. Choose one agent."
     : missing ? "Recipient changed. Type @ to choose again."
     : restricted ? restricted
+    : target === "all" && draft.batch ? "Review the last broadcast"
     : target === "all" ? "Idle agents only"
-    : tpSaved(target) ? "Read only"
+    : tpSleeping(target) ? "Sleeping" : tpSaved(target) ? "Read only"
+    : target?.state === "attention" && TP.pages.get(target.id)?.file_picker ? "File search is open in Terminal."
     : target?.state === "attention" ? (tpApprovalFor(target) || TP.pages.get(target.id)?.question ? "Respond above" : "Review the prompt in Terminal")
     : held ? "" : blocked ? `${target.handle} is ${target.state}`
     : claude ? "After the current step" : modes.length ? (next ? "After this turn" : target.agent === "agy" ? "After the current step" : "May wait for the current step")
     : TP.members.length > 1 ? "@ to switch" : "";
+  if (!draft.invalidAddress && sideCommand(value, true)) {
+    $("#tp-send").disabled = TP.sending || picking;
+    $("#tp-send").title = "Ask a side question";
+    $("#tp-send").setAttribute("aria-label", "Ask a side question");
+    $("#tp-hint").textContent = "Side question";
+  }
 }
 
 /* ---- attachments: session-bound originals and resumable uploaded copies ---- */
@@ -2185,9 +2647,9 @@ function pruneTaskDrafts(tasks) {
   }
 }
 
-async function tpUpload(item) {
+async function tpUpload(item, notify) {
   const path = `/api/chat-uploads/${item.id}`;
-  const update = () => { if (TP.files.includes(item)) { renderFiles(); renderComposer(); } };
+  const update = notify || (() => { if (TP.files.includes(item)) { renderFiles(); renderComposer(); } });
   const accept = (r) => { item.offset = r.offset; item.complete = r.complete; update(); };
   item.error = "";
   try {
@@ -2231,7 +2693,7 @@ function renderFiles() {
 function mentionQuery() {
   const input = $("#tp-input");
   const before = input.value.slice(0, input.selectionStart);
-  const m = before.match(/(?:^|\s)@([\p{L}\p{N}_-]*)$/u);
+  const m = before.match(/(?:^|\s)[@＠]([\p{L}\p{N}_-]*)$/u);
   return m ? m[1].toLowerCase() : null;
 }
 
@@ -2249,8 +2711,8 @@ function renderSuggestions() {
     .filter(o => rank(o) < 3).sort((a, b) => rank(a) - rank(b));
   box.classList.toggle("hidden", !options.length);
   box.innerHTML = options.map((o, i) => `<button type="button" class="${i === 0 ? "on" : ""}" data-pick="${esc(o.id)}">
-    ${o.m ? taskAgentAvatar(o.m, "xs") : ic("layers")}<b>${esc(o.handle)}</b>
-    <small class="muted">${o.m ? `${o.m.role ? esc(o.m.role) + " · " : ""}${o.m.lead ? "Lead · " : ""}${esc(agentInfo(o.m).label)} on ${esc(o.m.node)}${o.m.model ? " · " + esc(modelLabel(o.m.model)) : ""}` : "every idle agent"}</small></button>`).join("");
+    ${o.m ? taskAgentAvatar(o.m, "xs") : ic("layers")}<b>${o.m ? memberMarkup(o.m) : esc(o.handle)}</b>
+    <small class="muted">${o.m ? `${tpSleeping(o.m) ? "Sleeping · " : ""}${o.m.lead ? "Lead · " : ""}${esc(memberTerminal(o.m))} on ${esc(o.m.node)}${o.m.model ? " · " + esc(modelLabel(o.m.model)) : ""}` : "every idle agent"}</small></button>`).join("");
   $$("[data-pick]", box).forEach((b) => (b.onmousedown = (e) => { e.preventDefault(); pickMention(b.dataset.pick); }));
 }
 
@@ -2258,12 +2720,10 @@ function pickMention(id) {
   const input = $("#tp-input"), pos = input.selectionStart;
   const handle = id === "all" ? "@all" : TP.members.find(m => m.id === id)?.handle;
   if (!handle) return renderSuggestions();
-  let before = input.value.slice(0, pos).replace(/(^|\s)@[\p{L}\p{N}_-]*$/u, "$1");
+  let before = input.value.slice(0, pos).replace(/(^|\s)[@＠][\p{L}\p{N}_-]*$/u, "$1");
   // An earlier typed address (especially @all) must not override a later explicit choice.
   const prior = tpAddress(before);
-  if (prior && (prior === "@all" || TP.members.some(m => m.handle === prior))) {
-    before = before.replace(/^\s*\S+/, handle);
-  }
+  if (prior) before = handle + " " + before.slice(tpRecipientPrefix(before)[0].length);
   input.value = before + input.value.slice(pos);
   input.setSelectionRange(before.length, before.length);
   setTarget(id);
@@ -2289,55 +2749,174 @@ function onComposerKey(e) {
   if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); sendFromComposer(); }
 }
 
+// Retain the exact, tab-local broadcast until all recipients succeed or the
+// user dismisses it. Never rebuild a retry from the current roster or editor.
+function broadcastMember(row) {
+  return TP.members.find(m => m.id === row.id && m.node === row.node && m.session === row.session
+    && m.handle === row.handle && m.isolation_id === row.isolation);
+}
+function canRetryDelivery(row) {
+  const m = broadcastMember(row);
+  return row.status === "failed" && m?.state === "idle" && !m.delivery && !TP.sending;
+}
+function renderBroadcast(draft) {
+  const report = $("#tp-broadcast"), batch = draft.batch;
+  report.hidden = !batch;
+  if (!batch) {
+    report._key = "";
+    report.onclick = null;
+    if (report.firstChild) report.replaceChildren();
+    return;
+  }
+  const statuses = {waiting:"Waiting", sending:"Sending…", sent:"Sent", failed:"Not sent", unknown:"Unconfirmed"};
+  const {deliveries, payload, names} = batch;
+  const key = JSON.stringify([payload.request_id, draft.sending, deliveries.map(r =>
+    [r.status, r.error, !!broadcastMember(r), canRetryDelivery(r)])]);
+  if (report._key === key) return;
+  if (!report._key) report.open = true;
+  report._key = key;
+  const sent = deliveries.filter(r => r.status === "sent").length;
+  const needsCheck = deliveries.some(r => r.status === "unknown");
+  const summary = `Broadcast · ${sent}/${deliveries.length} sent`;
+  report.innerHTML = `<summary><span role="status">${summary}${needsCheck ? " · Check terminal" : ""}</span></summary>
+    <div class="tp-report-body">
+      <details><summary>Original message${names.length ? ` · ${names.length} attached` : ""}</summary>
+        <div class="tp-report-copy">${esc([payload.text,...names].filter(Boolean).join("\n"))}</div>
+      </details>
+      ${deliveries.map((r,i) => {
+        const member = broadcastMember(r);
+        const check = r.status === "unknown" && member;
+        const retry = r.status === "failed";
+        return `<div class="tp-report-row" data-status="${r.status}">
+          <b>${esc(r.handle)}</b><span>${statuses[r.status]}</span>
+          ${check ? `<a href="${sessHash(r.node,r.session,TP.id,r.id)}&amp;tab=screen">Check terminal</a>` : ""}
+          ${retry ? `<button class="btn ghost xs" type="button" data-retry="${i}" ${canRetryDelivery(r) ? "" : "disabled"}
+            aria-label="Retry ${esc(r.handle)}">Retry</button>` : ""}
+          ${r.error ? `<small>${esc(!member ? "Recipient changed." : retry && member.state !== "idle"
+            ? "Wait for the original agent to be idle." : r.error)}</small>` : ""}
+        </div>`;
+      }).join("")}
+      <div class="tp-report-options"><span>${needsCheck ? "Check unconfirmed messages before sending again." : "Only unsent messages can be retried."}</span>
+        <button type="button" class="btn ghost xs" data-dismiss ${draft.sending ? "disabled" : ""}>Clear broadcast</button>
+      </div>
+    </div>`;
+  report.onclick = e => {
+    const button = e.target.closest("button");
+    if (!button || button.disabled || TP.draft !== draft || draft.batch !== batch || draft.sending
+        || state.route !== "t/" + TP.id || !button.isConnected) return;
+    if (button.hasAttribute("data-dismiss")) {
+      if (draft.text === batch.original && draft.recipient === batch.recipient)
+        clearTaskDelivery(draft,batch,true);
+      draft.batch = null;
+      renderFiles();
+      renderComposer();
+      return;
+    }
+    const row = deliveries[Number(button.dataset.retry)];
+    if (row && canRetryDelivery(row)) submitTaskDelivery(draft, batch, [row]);
+  };
+}
+
 async function sendFromComposer() {
   const input = $("#tp-input");
   const draft = TP.draft, taskId = TP.id;
   if (!draft || !input || state.route !== "t/" + taskId) return;
+  const shown = $("#tp-broadcast-targets").dataset.recipients;
   renderComposer();
   if ($("#tp-send").disabled) return;
-  const original = input.value;
+  const original = input.value, recipient = draft.recipient;
   const target = currentTarget();
+  if (target === "all" && shown !== $("#tp-broadcast-targets").dataset.recipients)
+    return toast("The idle recipients changed. Check the names before sending.", true);
   const text = tpMessageText(original, target);
+  const shortcut = sideCommand(original, true);
+  if (shortcut) {
+    if (TP.files.length) return toast("Remove attachments to ask a side question.", true);
+    if (shortcut.address && shortcut.address !== target?.handle)
+      return toast("Choose one agent for your side question.", true);
+    if (await TP.btw.shortcut(shortcut.question) && TP.draft === draft && input.value === original) {
+      input.value = shortcut.prefix;
+      autoGrow(input);
+      renderSuggestions();
+      renderComposer();
+    }
+    return;
+  }
   const followup = followupModesForTask(target).length ? $("#tp-followup").value : "";
   if (followup && /^[!/]/.test(text)) return;
   const uploadIds = TP.files.map((f) => f.id);
   const payload = followup ? { text, followup } : { text };
   if (target === "all") payload.request_id = chatRequestId();
   if (!followup || uploadIds.length) payload.upload_ids = uploadIds;
-  const targets = target === "all" ? TP.members.filter((m) => m.state === "idle" && !m.delivery) : [target];
+  const targets = target === "all" ? tpIdleTargets() : [target];
   if (!targets.length) { toast("No agent is idle right now.", true); return; }
   // Capture all routes while this task is still active, including the later recipients of @all.
-  const deliveries = targets.map(m => ({handle:m.handle, url:tpUrl(m).replace("?", "/send?")}));
+  const deliveries = targets.map(m => ({id:m.id, handle:m.handle, node:m.node, session:m.session,
+    isolation:m.isolation_id, url:tpUrl(m).replace("?", "/send?"), status:"waiting"}));
+  const batch = {taskId, original, recipient, target, payload, deliveries, names:TP.files.map(item => item.file.name)};
+  if (target === "all") draft.batch = batch;
+  return submitTaskDelivery(draft, batch, deliveries);
+}
+
+async function submitTaskDelivery(draft, batch, attempts) {
+  const {taskId,target,payload,deliveries} = batch;
+  const {followup} = payload;
   draft.sending = true; renderComposer();
-  const failed = [];
-  for (const {url, handle} of deliveries) {
+  for (const row of attempts) {
+    row.status = "sending";
+    row.error = "";
+    if (TP.draft === draft && draft.batch === batch) renderBroadcast(draft);
     try {
-      const result = await post(url, payload);
+      const result = await post(row.url, payload);
       if (result?.ok !== true || (followup && result.followup !== followup))
-        throw new Error("Delivery unconfirmed. Check the terminal before retrying.");
+        throw Object.assign(new Error(result?.error || "Delivery unconfirmed. Check the terminal before retrying."),
+          {delivery:result?.delivery});
+      row.status = "sent";
       if (followup) toast(taskId + " · " + followupReceipt(followup, result, target.agent));
-    } catch (e) { failed.push(handle + ": " + e.message); }
+    } catch (e) {
+      row.status = e.delivery === "not_attempted" ? "failed" : "unknown";
+      row.error = e.message;
+    }
   }
   draft.sending = false;
   const active = TP.draft === draft && TP.id === taskId;
-  if (failed.length < deliveries.length) {
-    if (draft.text === original) {
-      draft.text = "";
-      const current = active && $("#tp-input");
-      if (current && current.value === original) { current.value = ""; autoGrow(current); renderSuggestions(); }
-    }
-    draft.files = draft.files.filter(file => {
-      if (!uploadIds.includes(file.id)) return true;
-      if (file.thumb) URL.revokeObjectURL(file.thumb);
-      return false;
-    });
+  if (active) for (const row of attempts) {
+    const page = TP.pages.get(row.id);
+    if (page) page.idleStamp = "";
   }
-  if (failed.length) toast(taskId + " · " + failed.join(" · "), true);
+  const failed = deliveries.filter(row => row.status !== "sent");
+  if (!failed.length) {
+    if (draft.batch === batch) {
+      draft.batch = null;
+      toast(`${taskId} · Broadcast · ${deliveries.length}/${deliveries.length} sent`);
+    }
+    clearTaskDelivery(draft, batch, active);
+  } else if (target !== "all") {
+    toast(taskId + " · " + failed[0].handle + ": " + failed[0].error, true);
+  } else if (!active) {
+    toast(taskId + " · Review broadcast delivery in this task.", true);
+  }
   if (!active) {
-    if (!draft.text && !draft.files.length && tpDrafts.get(taskId) === draft) tpDrafts.delete(taskId);
+    if (!draft.text && !draft.files.length && !draft.batch && tpDrafts.get(taskId) === draft) tpDrafts.delete(taskId);
     return;
   }
   renderFiles();
   renderComposer();
   pollTaskPage();
+}
+
+function clearTaskDelivery(draft, batch, active) {
+  const {original,recipient,target,payload} = batch;
+  // A new recipient may already have a draft with exactly the same words.
+  if (draft.text === original && draft.recipient === recipient) {
+    draft.text = "";
+    if (active && payload.followup && recipient && tpLead() && !target.lead) recipient.guiding = true;
+    const current = active && $("#tp-input");
+    if (current && current.value === original) { current.value = ""; autoGrow(current); renderSuggestions(); }
+  }
+  draft.files = draft.files.filter(file => {
+    if (!payload.upload_ids?.includes(file.id)) return true;
+    if (file.thumb) URL.revokeObjectURL(file.thumb);
+    return false;
+  });
 }

@@ -20,7 +20,8 @@ async function run(browser, phone) {
     transcript:'/private/fixture/log3.jsonl', prompt:'DO NOT RENDER'};
   const sessions = [
     {...session,id:'tmux:%0',name:'codex:0.0',transcript:null},
-    {...session,id:'tmux:%2',name:'codex-resume-aaa:0.0',task_ids:['T-0002'],transcript:'/private/fixture/log2.jsonl'},
+    {...session,id:'tmux:%2',name:'codex-resume-aaa:0.0',task_ids:['T-0002'],transcript:'/private/fixture/log2.jsonl',
+      task_identities:{'T-0002':{role:'Designer',label:'Custom',handle:'@custom'}}},
     session,
     {...session,id:'tmux:%4',name:'Gemini',agent:'agy',model:'gemini-example',cwd:'/test/projects/'+ 'z'.repeat(160)},
   ];
@@ -29,6 +30,7 @@ async function run(browser, phone) {
     '/api/tasks':[task,{...task,id:'T-0002',title:'Other <title>'}],
     '/api/projects':[{title:'Sample',slug:'a',rel:'projects/a',tasks:1,open:1,by_status:{}}],
     '/api/calls':{active:[],recent:[]}, '/api/fs':{items:[]}, '/api/settings/translation':{enabled:false},
+    '/api/task-exchanges':{items:[{task:'T-0002',title:'Other <title>',from:'@editor',to:'@designer',status:'delivered'}]},
     '/api/handoffs':[], '/api/stats':[], '/api/history':[], '/api/shares':{spaces:[],nodes:[]},
     [taskPath + '/chats']:{participants:[],linked_chats:[]},
   };
@@ -109,6 +111,30 @@ async function run(browser, phone) {
     assert.equal(await page.locator('.gc[data-go]').count(),4);
     assert((await page.locator('.gc[data-go]').allTextContents()).some(t=>t.includes('T-0002 · Other <title>')));
     assert.equal(await page.locator('#nav-running').getByText('Codex %3',{exact:false}).count(),1);
+    const nav=page.locator('#nav-running a').filter({hasText:'@custom'});
+    assert.equal(await nav.locator('.running-primary').textContent(),'@custom · Designer');
+    assert.equal(await nav.locator('small').textContent(),'T-0002 · Codex %2');
+    const card=page.locator('.gc[data-go]').filter({hasText:'@custom'});
+    assert.equal(await card.locator('.gh b').textContent(),'@custom · Designer');
+    assert.match(await card.locator('.gh small').textContent(),/^Codex %2 · /);
+    assert.deepEqual(await page.evaluate(()=>{
+      const sample={agent:'codex',id:'tmux:%4',kind:'tmux',task_identities:{
+        'T-0001':{handle:'@builder-mac',role:'coder1',label:'Builder'},
+        'T-0002':{handle:'@builder',role:'coder2',label:'Builder'}}};
+      const {route,sessionTaskId}=state;
+      try {
+        state.sessionTaskId='T-0002';
+        return ['t/T-0001','discuss/T-0002','s/mac/tmux:%4','agents','t/T-0003'].map(r=>{
+          state.route=r;
+          return runningName(sample);
+        });
+      } finally { Object.assign(state,{route,sessionTaskId}); }
+    }),['@builder-mac · coder1','@builder · coder2','@builder · coder2','Codex %4','Codex %4']);
+    await page.locator('#recent-exchanges').getByText('@editor → @designer').waitFor();
+    assert.equal(await page.locator('#recent-exchanges .wi').getAttribute('href'),'#t/T-0002');
+    assert.match(await page.locator('#view').innerText(),/Direct calls · latest 12/i);
+    assert.deepEqual(await page.evaluate(()=>[0,1].map(i=>memberName({agent:'agy',
+      label:i ? 'agy-c3-aaa' : 'Gemini',session:'tmux:%'+i}))),['Gemini %0','Gemini %1']);
     assert(await page.evaluate(()=>document.body.scrollWidth<=window.innerWidth));
     assert.deepEqual(errors,[]);
     console.log(phone ? '390px dark' : '1440px light','OK: pane numbers, task identity, verification, selection and Agents');

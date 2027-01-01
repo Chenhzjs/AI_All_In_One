@@ -82,6 +82,43 @@ class CollaborationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.sent), 1)
         return self.relay.items[0]
 
+    async def test_idle_revision_is_opaque_and_requires_a_verified_idle_binding(self):
+        from aihub.node import Node
+        node = Node.__new__(Node)
+        node.gui = SimpleNamespace(list=lambda: [])
+        row = self.rows[1]
+        log = self.data / ("rollout-date-" + row["binding"].split(":")[1] + ".jsonl")
+        pane = dict(id=row["session"], agent="codex", kind="tmux", node="mac", state="idle", transcript=str(log))
+
+        async def roster():
+            with patch("aihub.node.tmux.list_panes", return_value=[pane.copy()]), \
+                    patch("aihub.node.agent_settings.current", return_value={}):
+                live, = await node.rpc_list_sessions()
+            with patch.object(self.hub, "list_sessions", return_value=[live]):
+                members = await self.hub.task_chats.participants(self.tid)
+            return members[1].get("transcript_revision")
+
+        self.assertIsNone(await roster())
+        log.write_text("hello")
+        first = await roster()
+        self.assertRegex(first, r"^[a-f0-9]{24}$")
+        self.assertEqual(await roster(), first)
+        replacement = self.data / "replacement"
+        replacement.write_text("world")
+        replacement.replace(log)
+        second = await roster()
+        self.assertNotEqual(second, first)  # same name and size, new inode
+        node._transcript_epoch = b"reconnected"
+        self.assertNotEqual(await roster(), second)
+        self.state[1] = "busy"
+        self.assertIsNone(await roster())
+        self.state[1] = "idle"
+        pane["state"] = "attention"
+        self.assertIsNone(await roster())
+        pane["state"] = "idle"
+        pane["transcript"] = str(log.rename(self.data / "different.jsonl"))
+        self.assertIsNone(await roster())
+
     async def test_handoffs_are_read_only_and_require_current_task_and_members(self):
         x = await self.ask()
         x.update(status="delivered", direction="reply")
@@ -92,6 +129,9 @@ class CollaborationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.relay.handoffs([dict(self.task, created="different")]), [])
         summary = json.loads((await self.hub.r_task_exchanges(None)).text)["items"]
         self.assertEqual(summary[0]["task"], self.tid)
+        recent = json.loads((await self.hub.r_task_exchanges(SimpleNamespace(query={"view":"recent"}))).text)
+        self.assertEqual(recent["total"], len(summary))
+        self.assertEqual(set(recent["items"][0]), {"task", "title", "from", "to", "status", "updated"})
         for field in ("binding", "source", "sender", "recipient", "question", "reply", "token"):
             self.assertNotIn(field, summary[0])
         req = SimpleNamespace(query={"view": "handoff"}, match_info={"tid": self.tid, "exchange": x["id"]})
@@ -116,6 +156,49 @@ class CollaborationTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "already exists"):
             await self.hub.r_fs_put(req)
         self.assertEqual((self.hub.root / "memory/example.md").read_text(), "Example")
+
+    async def test_restart_waits_for_verified_history_without_replaying_the_question(self):
+        await self.ask()
+        relay = Collaboration(self.hub, self.data)
+        x = relay.items[0]
+        original = relay.file.read_bytes()
+        self.logs[1].append(dict(role="assistant", phase="final_answer", text="Done"))
+        await relay.advance(x)
+        self.assertIn(x["id"], relay.observed)
+
+        async def unavailable(method, **kw):
+            if failure == "timeout":
+                raise TimeoutError()
+            if failure == "absent":
+                return dict(await self.rpc(method, **kw), session="", state="absent", ready=False, running=False)
+            if method == "read":
+                raise ConnectionError()
+            return await self.rpc(method, **kw)
+
+        for failure in ("timeout", "absent", "read"):
+            with patch.object(self.hub.nodes["mac"], "call", unavailable):
+                await relay.advance(x)
+            self.assertEqual(x["status"], "waiting")
+            self.assertNotIn(x["id"], relay.observed)
+            self.assertEqual(relay.file.read_bytes(), original)
+            await relay.advance(x)
+            self.assertEqual(len(self.sent), 1)
+        await relay.advance(x)
+        self.assertEqual(x["status"], "delivered")
+        self.assertEqual([i for i, _ in self.sent], [1, 0])
+
+    async def test_restart_still_blocks_a_different_live_session(self):
+        await self.ask()
+        relay = Collaboration(self.hub, self.data)
+
+        async def moved(method, **kw):
+            self.assertEqual(method, "resolve_conversation")
+            return dict(await self.rpc(method, **kw), session="tmux:%90")
+
+        with patch.object(self.hub.nodes["mac"], "call", moved):
+            await relay.advance(relay.items[0])
+        self.assertEqual(relay.items[0]["status"], "blocked")
+        self.assertEqual(len(self.sent), 1)
 
     async def test_return_exactly_once_after_restart_busy_approval_and_stable_final(self):
         x = await self.ask()
@@ -292,6 +375,63 @@ class CollaborationTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("reviewed answer", self.sent[1][1])
         self.assertNotIn("latest", self.sent[1][1])
 
+    async def guide_recipient(self, x, text, *, mode="steer", ok=True):
+        row = self.rows[1]
+        self.state[1] = "busy"
+        conn = self.hub.nodes["mac"]
+        conn.info.update(cli_followups=True)
+        async def send(method, **kw):
+            if method != "followup":
+                return await self.rpc(method, **kw)
+            self.logs[1].append(dict(role="user", text=kw["text"]))
+            # The transcript can change before the RPC releases the input reservation.
+            await self.relay.advance(x)
+            self.assertEqual(x["status"], "waiting")
+            return dict(ok=ok, followup=mode)
+        with patch.object(conn, "call", send):
+            result = await self.hub.task_chats.followup(self.tid, row["id"], "mac", row["session"],
+                                                        text, mode, row["binding"])
+            self.assertEqual(result["ok"], ok)
+
+    async def test_receiver_steering_keeps_the_original_reply_after_restart(self):
+        x = await self.ask()
+        for note in ("Check the draft.", "Include the verification."):
+            self.logs[1].append(dict(role="assistant", phase="commentary", text="Working."))
+            await self.guide_recipient(x, note)
+            await self.relay.advance(x)
+            self.assertEqual(x["status"], "waiting")
+            self.assertNotIn(note, self.relay.file.read_text())
+        relay = Collaboration(self.hub, self.data)
+        self.logs[1].append(dict(role="assistant", phase="final_answer", text="Verified."))
+        self.state[1] = "idle"
+        for _ in range(3):
+            await relay.advance(relay.items[0])
+        self.assertEqual(relay.items[0]["status"], "delivered")
+        self.assertEqual([i for i, _ in self.sent], [1, 0])
+        self.assertIn("Verified.", self.sent[-1][1])
+        self.assertNotIn("Include the verification.", self.sent[-1][1])
+
+    async def test_steer_receipt_cannot_move_a_final_answer_or_cross_unverified_input(self):
+        x = await self.ask()
+        await self.guide_recipient(x, "Confirm the count.")
+        first, guide = self.logs[1]
+        final = dict(role="assistant", phase="final_answer", text="First.")
+        other = dict(role="assistant", phase="final_answer", text="Other.")
+        for extra in ([guide, guide], [dict(guide, text="Other task")], [dict(guide, text="[AIHub task T-9999]")]):
+            self.assertFalse(self.relay._turn(x, dict(state="idle", messages=[first, *extra, other]))[1])
+        page = dict(state="idle", messages=[first, final, guide, other])
+        self.assertEqual(self.relay._turn(x, page)[1], "First.")
+
+    async def test_unconfirmed_or_queued_guidance_cannot_extend_a_relay(self):
+        x = await self.ask()
+        for mode, ok, text in (("steer", False, "Unconfirmed."), ("queue", True, "Next."),
+                               ("steer", True, "[AIHub task T-9999] Other.")):
+            await self.guide_recipient(x, text, mode=mode, ok=ok)
+            self.assertNotIn("steers", x)
+        await self.relay.advance(x)
+        self.assertEqual(x["status"], "blocked")
+        self.assertEqual(len(self.sent), 1)
+
     async def test_unrelated_answer_and_cancellation(self):
         x = await self.ask()
         self.logs[1].extend([dict(role="user", text="separate"), dict(role="assistant", text="unrelated")])
@@ -306,6 +446,92 @@ class CollaborationTest(unittest.IsolatedAsyncioTestCase):
         self.relay.cancel(self.tid, x["id"])
         await self.relay.advance(x)
         self.assertEqual(x["status"], "cancelled")
+        self.assertEqual(len(self.sent), 1)
+
+    async def test_slow_claude_keeps_only_this_questions_files_and_returns_once_after_restart(self):
+        self.question["session"] = self.turn(2) + ":@claude"
+        x = await self.ask()
+        source = re.search(r"Return address (\S+)\.", self.logs[0][-1]["text"])[1]
+        self.state[0] = "busy"
+        with patch("time.time", return_value=x["created"]) as clock:
+            args = dict(action="claim", source=source, paths=["app.py", "released.py"])
+            claim = await self.invoke("task_files", args)
+            self.assertTrue(claim["ok"])
+            await self.invoke("task_files", dict(args, action="release", paths=["released.py"]))
+            self.relay.claims.change(self.task, dict(self.rows[0], handle="@claude"), "claim", ["old.py"])
+            for minutes in (10, 23, 31, 42, 51, 65):
+                clock.return_value = x["created"] + minutes * 60
+                await self.relay.advance(x)
+                self.assertEqual(x["status"], "waiting")
+                self.assertEqual(len(self.sent), 1)
+                self.assertFalse(self.relay.claims.reserved("demo", "released.py"))
+                self.assertTrue(self.relay.claims.reserved("demo", "app.py"))
+            self.assertFalse(self.relay.claims.reserved("demo", "old.py"))
+            self.assertIn("Still working", self.relay.view(self.task)["exchanges"][0]["detail"])
+            released = await self.invoke("task_files", dict(args, action="release"))
+            self.assertEqual(released["paths"], ["app.py"])
+            self.assertEqual(released["remaining"], [])
+            relay = Collaboration(self.hub, self.data)
+            x = relay.items[0]
+            self.state[0] = "idle"
+            self.logs[0].append(dict(role="assistant", text="Complete", stop_reason="end_turn"))
+            for _ in range(4):
+                await relay.advance(x)
+            self.assertEqual(x["status"], "delivered")
+            self.assertEqual([i for i, _ in self.sent], [0, 2])
+            self.assertIn("Complete", self.sent[-1][1])
+
+    async def test_verified_busy_can_cross_deadline_and_queue_gets_its_own_window(self):
+        x = await self.ask()
+        self.state[1] = "busy"
+        with patch("time.time", return_value=x["created"] + TTL + 1) as clock:
+            await self.relay.advance(x)
+            self.assertEqual(x["status"], "waiting")
+            saved = self.relay.file.read_bytes()
+            clock.return_value += 1
+            await self.relay.advance(x)
+            self.assertEqual(saved, self.relay.file.read_bytes())
+            clock.return_value += TTL - 10
+            self.state[:2] = ["attention", "idle"]
+            self.logs[1].append(dict(role="assistant", phase="final_answer", text="Done"))
+            for _ in range(2):
+                await self.relay.advance(x)
+            self.assertEqual(x["status"], "queued")
+            queued = x["queued_at"]
+            relay = Collaboration(self.hub, self.data)
+            x = relay.items[0]
+            clock.return_value = queued + TTL - 1
+            for _ in range(2):
+                await relay.advance(x)
+            self.assertEqual(x["status"], "queued")
+            clock.return_value += 1
+            await relay.advance(x)
+            self.assertEqual(x["status"], "expired")
+            self.assertIn("Reply ready", x["detail"])
+            self.assertEqual(len(self.sent), 1)
+
+    async def test_unverified_busy_and_offline_have_no_automatic_extension(self):
+        x = await self.ask()
+        self.state[1] = "busy"
+        self.logs[1].clear()
+        with patch("time.time", return_value=x["created"] + TTL):
+            await self.relay.advance(x)
+            self.assertEqual(x["status"], "expired")
+            self.assertNotIn("last_work_at", x)
+            x["status"] = "waiting"
+            self.hub.nodes.clear()
+            await self.relay.advance(x)
+            self.assertEqual(x["status"], "expired")
+            self.assertEqual(len(self.sent), 1)
+
+    async def test_other_turn_cannot_renew_or_forward(self):
+        x = await self.ask()
+        self.state[1] = "busy"
+        self.turn(1)
+        with patch("time.time", return_value=x["created"] + 1200):
+            await self.relay.advance(x)
+        self.assertEqual(x["status"], "blocked")
+        self.assertNotIn("last_work_at", x)
         self.assertEqual(len(self.sent), 1)
 
     async def test_expiry_and_no_retry_on_uncertain(self):

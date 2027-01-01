@@ -1,5 +1,6 @@
 """Automatic delivery uses synthetic pane metadata, log excerpts and screen frames only."""
 import asyncio
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -140,6 +141,76 @@ class RelaySend(unittest.IsolatedAsyncioTestCase):
         self.paste.assert_not_awaited()
         self.screen.side_effect = [FRAME, FRAME, ECHO]
         self.assertEqual((await self.send())["delivery"], "delivered")
+
+    def registered_claude(self):
+        self.configure("claude")
+        self.enterContext(patch.object(tmux.sys, "platform", "darwin"))
+        target = "agent:@3.%8"
+        started = "Mon Jan  5 10:30:00 2026"
+        self.entry = dict(pid=103, pidDomain="darwin", kind="interactive", entrypoint="cli",
+                          procStart=started, tmux=target, cwd=".", sessionId=UID)
+        self.registration = self.home / "sessions" / "103.json"
+        self.registration.parent.mkdir()
+        self.registration.write_text(json.dumps(self.entry))
+        rows = "".join(f"{pid} {parent} {started}\n" for pid, parent in ((100, 1), (102, 100), (103, 102), (104, 100)))
+        self.ps = self.enterContext(patch.object(tmux.subprocess, "run", return_value=Mock(stdout=rows)))
+
+        async def props(*args):
+            if "window_id" in args[-1]:
+                return f"100\t{target}\n"
+            return await self.props(*args)
+        self.run.side_effect = props
+        return FRAME.replace("» Ask Codex to do anything", "❯")
+
+    async def test_registered_claude_long_answer_without_visible_tail(self):
+        frame = self.registered_claude()
+        self.log.page.return_value["messages"][-1]["text"] = HISTORY + "later section " * 60
+        self.screen.side_effect = [frame, frame, frame, frame.replace("❯", "❯ " + BODY)]
+        with self.assertRaisesRegex(ValueError, "recent chat history"):
+            await tmux.check_restart(dict(self.pane, pin_only=True))
+        self.assertEqual((await self.send())["delivery"], "delivered")
+        self.paste.assert_awaited_once_with("%8", BODY)
+        self.assertEqual(self.keys(), [("send-keys", "-t", "%8", "Enter")])
+        self.assertEqual(self.ps.call_count, 2)
+        self.assertEqual(self.ps.call_args.kwargs["env"]["TZ"], "UTC")
+
+    async def test_registered_claude_mismatch_blocks_even_with_visible_history(self):
+        frame = self.registered_claude()
+        for change in (dict(sessionId="other"), dict(pid=104), dict(pidDomain="other"),
+                       dict(procStart="previous"), dict(tmux="agent:@4.%8"), dict(kind="background"),
+                       dict(entrypoint="other"), dict(cwd=str(self.home))):
+            with self.subTest(change=change):
+                self.registration.write_text(json.dumps({**self.entry, **change}))
+                self.screen.side_effect = [frame, frame]
+                self.assertIn("live session", (await self.send())["error"])
+        self.registration.write_text(json.dumps(self.entry))
+        self.registration.with_name("104.json").write_text(json.dumps(dict(self.entry, pid=104)))
+        self.assertIn("live session", (await self.send())["error"])
+        self.paste.assert_not_awaited()
+        self.assertEqual(self.keys(), [])
+
+    async def test_registered_claude_does_not_bypass_drafts_or_approvals(self):
+        frame = self.registered_claude()
+        for bad in (frame.replace("❯", "❯ draft"), frame.replace("❯", "❯\n  more"),
+                    frame + "\nPress Enter to confirm", frame + "\nQueued follow-up inputs"):
+            self.screen.side_effect = [bad, bad]
+            self.assertEqual((await self.send())["delivery"], "not_attempted")
+        self.paste.assert_not_awaited()
+
+    async def test_claude_registration_lost_during_paste_prevents_enter(self):
+        frame = self.registered_claude()
+        self.screen.side_effect = [frame, frame, frame.replace("❯", "❯ " + BODY)]
+        self.paste.side_effect = lambda *_: self.registration.unlink()
+        self.assertEqual((await self.send())["delivery"], "unknown")
+        self.paste.assert_awaited_once()
+        self.assertEqual(self.keys(), [])
+
+    async def test_unregistered_claude_still_requires_visible_history(self):
+        self.configure("claude")
+        frame = FRAME.replace("» Ask Codex to do anything", "❯").replace(HISTORY, "Other chat")
+        self.screen.side_effect = [frame]
+        self.assertIn("recent chat history", (await self.send())["error"])
+        self.paste.assert_not_awaited()
 
 
 class ApprovalKeys(unittest.IsolatedAsyncioTestCase):

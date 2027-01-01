@@ -279,7 +279,7 @@ class Config(unittest.TestCase):
         self.enterContext(patch.dict("os.environ", {"CODEX_HOME": str(root)}))
         http = self.enterContext(patch("aihub.local_mac.http.client.HTTPConnection"))
         names = ["task_brief", "update_task", "list_linked_chats", "read_linked_chat", "search_codex_history",
-                 "search_memory", "get_memory", "propose_memory", "write_memory"]
+                 "search_memory", "get_memory", "propose_memory", "write_memory", "track_artifact", "list_tracked_artifacts"]
         for agent in ("agy", "codex"):
             http.reset_mock()
             settings.connect_mcp(agent, "https://example.invalid/mcp", "example")

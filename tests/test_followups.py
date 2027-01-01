@@ -65,6 +65,21 @@ class Terminal(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([c.args for c in self.run.await_args_list if c.args[0] == "send-keys"],
                              [("send-keys", "-t", "%12", "Enter")])
 
+    async def test_claude_folded_guidance_keeps_live_spinner_and_checks_line_count(self):
+        chat, frame, _ = self.claude_fixture()
+        folded = ("✢ Processing…\n ● high · /effort\n──────\n❯\u00a0[Pasted text #1 +4 lines] \n"
+                  "──────\n  paste again to expand")
+        self.assertEqual(tmux.conversation_terminal_state("claude", folded), "busy")
+        self.assertEqual(tmux.conversation_terminal_state("claude", folded.replace("Processing…", "Done")), "idle")
+        self.assertEqual(tmux.conversation_terminal_state("claude", folded + "\nEnter to confirm"), "attention")
+        for echo, ok in [(folded, True), (folded.replace("+4", "+3"), False)]:
+            self.screen.side_effect = [frame, echo]
+            self.run.reset_mock()
+            result = await followups.deliver(self.node, SID, chat, "旁问参考\n\n问\n\n答", "steer")
+            self.assertEqual(result["ok"], ok)
+            self.assertEqual([c.args[-1] for c in self.run.await_args_list if c.args[0] == "send-keys"],
+                             ["Enter"] if ok else [])
+
     async def test_claude_never_overwrite_draft_or_answer_approval(self):
         chat, frame, _ = self.claude_fixture()
         for screen in (frame.replace("❯ ", "❯ my draft"), frame.replace("❯ ", "❯ \n   second line"),

@@ -16,7 +16,8 @@ else:
 
 
 QUESTION, REPLY = "a1" * 16, "b2" * 16
-DIRECT = dict(node="mac", session="tmux:%1", text="private assignment", wait=False)
+DIRECT = dict(node="mac", session="tmux:%9", text="private assignment", wait=False)
+RECIPIENT = "tmux:%1"
 LEGACY = dict(node="mac", session="delivery:" + QUESTION, text="recover", wait=False)
 
 
@@ -41,6 +42,12 @@ class CheckDelivery(unittest.IsolatedAsyncioTestCase):
         return result
 
     async def rpc(self, method, **kw):
+        if method == "list_sessions":
+            pages = [await self.rpc("read", session=row["session"]) for row in self.rows]
+            sessions = [dict(p["session"], transcript=p["transcript"]) for p in pages]
+            return sessions + [dict(kind="tmux", id=DIRECT["session"], agent="codex", state="idle")]
+        if method == "read" and kw["session"] == DIRECT["session"]:
+            return dict(state="idle", messages=[], session=dict(id=kw["session"], agent="codex", kind="tmux"))
         if method == "send_verified":
             self.direct.append((kw["session"], kw["text"]))
             return self.result
@@ -48,7 +55,7 @@ class CheckDelivery(unittest.IsolatedAsyncioTestCase):
             ident, recover = kw["delivery_id"], kw["recover"]
             self.checks.append((ident, recover))
             if self.sent and recover:
-                self.assertTrue(self.hub.task_chats.reserves("mac", DIRECT["session"]))
+                self.assertTrue(self.hub.task_chats.reserves("mac", RECIPIENT))
             return self.receipts.get(ident, receipt(ident))
         return await fixtures.CollaborationTest.rpc(self, method, **kw)
 
@@ -97,10 +104,11 @@ class CheckDelivery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.checks, [(QUESTION, False), (REPLY, False)])
 
     async def test_handoff_error_keeps_checkable_receipt(self):
-        result = await self.invoke("handoff", dict(src_node="mac", src_session="tmux:%0",
-                                                  dst_node="mac", dst_session="tmux:%1"), error=True)
-        self.assertEqual(json.loads(result["content"][0]["text"])["delivery_id"], QUESTION)
-        self.assertEqual(await self.check(), receipt(QUESTION))
+        with patch.dict(self.ctx, caller="mac/tmux:%0"):
+            result = await self.invoke("handoff", dict(src_node="mac", src_session="tmux:%0",
+                                                      dst_node="mac", dst_session=RECIPIENT), error=True)
+            self.assertEqual(json.loads(result["content"][0]["text"])["delivery_id"], QUESTION)
+            self.assertEqual(await self.check(), receipt(QUESTION))
         self.assertEqual(self.checks, [(QUESTION, False)])
 
     async def test_receipt_scoped_to_the_original_local_client_and_connection(self):
@@ -152,7 +160,7 @@ class CheckDelivery(unittest.IsolatedAsyncioTestCase):
         self.receipts[QUESTION] = receipt(REPLY, True)
         await self.check(True, error=True)
         self.assertEqual(x["status"], "uncertain")
-        self.assertFalse(self.hub.task_chats.reserves("mac", DIRECT["session"]))
+        self.assertFalse(self.hub.task_chats.reserves("mac", RECIPIENT))
         self.receipts[QUESTION] = receipt(QUESTION, True)
         self.assertEqual((await self.check(True))["exchange_status"], "waiting")
         self.assertEqual(x["status"], "waiting")
@@ -206,7 +214,7 @@ class CheckDelivery(unittest.IsolatedAsyncioTestCase):
 
     async def test_busy_recipient_and_expired_watch_never_trigger_an_enter(self):
         x = await self.pending()
-        with patch.dict(self.hub.task_chats._sending, {("mac", DIRECT["session"]): self.tid}):
+        with patch.dict(self.hub.task_chats._sending, {("mac", RECIPIENT): self.tid}):
             await self.check(True, error=True)
         ticket = self.relay.checks[x["id"]]
         self.relay.checks[x["id"]] = (*ticket[:3], 0)
@@ -233,7 +241,7 @@ class CheckDelivery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(x["status"], "waiting")
         self.assertEqual(self.checks, [(QUESTION, True), (QUESTION, False)])
         self.assertEqual(len(self.sent), 1)
-        self.assertFalse(self.hub.task_chats.reserves("mac", DIRECT["session"]))
+        self.assertFalse(self.hub.task_chats.reserves("mac", RECIPIENT))
 
     async def test_restart_does_not_restore_a_recovery_capability(self):
         await self.pending()

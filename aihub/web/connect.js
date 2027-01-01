@@ -298,6 +298,7 @@ async function openAgentConfig(node) {
         bindModelOptions(row, model, $("[data-ac-effort]", row), opts, initial, true);
       };
       draw(data.options[preset] || {}, data.defaults[preset] || {});
+      bindStartPermissions(row, "ac", node, preset, data.defaults[preset]?.permissions);
       watchModelOptions(row, node, preset, (opts, raw) => {
         // Setup's empty values follow the CLI itself, even if the hub has a saved override.
         data.options[preset] = raw || { ...opts, default_model: opts.cli_default_model ?? opts.default_model,
@@ -310,6 +311,15 @@ async function openAgentConfig(node) {
   const load = async (promise) => {
     try {
       const result = await promise;
+      const machine = state.nodes.find(n => n.name === node);
+      if (result.defaults && machine?.start_permissions) {
+        for (const [preset, profile] of Object.entries(machine.start_permissions)) {
+          profile.default = result.defaults[preset]?.permissions ?? "";
+        }
+      }
+      if (result.defaults && machine?.codex_start_permissions === true) {
+        machine.codex_default_permissions = result.defaults.codex?.permissions || "";
+      }
       if (!dlg.open) return false;
       const opening = !data;
       data = { ...data, ...result };
@@ -347,8 +357,9 @@ async function openAgentConfig(node) {
     if (save) {
       const preset = save.dataset.acSave;
       const model = $(`[data-ac-model="${CSS.escape(preset)}"]`, dlg)?.value || "", effort = $(`[data-ac-effort="${CSS.escape(preset)}"]`, dlg)?.value || "";
-      const speed = fastOption(save.closest(".ac-defaults"));
-      if (!await load(post(`${base}/presets/${encodeURIComponent(preset)}/defaults`, { model, effort, ...speed }))) return;
+      const row = save.closest(".ac-defaults"), speed = fastOption(row);
+      if (!await load(post(`${base}/presets/${encodeURIComponent(preset)}/defaults`,
+          { model, effort, ...speed, ...startPermissionsOption(row) }))) return;
       const fast = speed.fast == null ? "" : speed.fast ? ", Fast on" : ", Fast off";
       toast(`New ${preset} sessions on ${node}: ${model ? modelLabel(model, data.options[preset]) : "agent's default model"}${effort ? ", " + effortLabel(effort) : ""}${fast}`);
     }

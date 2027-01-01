@@ -1,10 +1,12 @@
 """Fast selection and safe session restarts. Only mock clients and fake terminal frames."""
 import asyncio
 import shlex
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 
-from aihub import codex_models, node, tmux
+from aihub import codex_models, codex_permissions, launch_permissions, node, tmux
 
 MODEL = "gpt-fast-capable"
 CHAT = "codex:00000000-0000-4000-8000-000000000001"
@@ -67,6 +69,32 @@ class Restart(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(tmux, "run", return_value="0 2"))
         self.closed = self.enterContext(patch.object(node, "_codex_writer_closed", return_value=True))
 
+    async def test_permission_flags_start_resume_and_preserve_exact_thread(self):
+        self.n.start_permissions = {"codex": launch_permissions.StartPermissions(
+            Path(self.enterContext(tempfile.TemporaryDirectory())), "codex")}
+        self.n.start_permissions["codex"].save("full")
+        result = await self.n.rpc_launch("codex", cwd=".", fast=True)
+        self.assertEqual(result["launch_permissions"], dict(mode="Full Access", sandbox="danger-full-access",
+                                                            approval="never"))
+        self.assertEqual(shlex.split(self.launch.await_args.args[0]),
+                         ["codex", "--sandbox", "danger-full-access", "--ask-for-approval", "never",
+                          "-c", "service_tier=priority"])
+        for mode, flags in codex_permissions.FLAGS.items():
+            result = await self.n.rpc_launch("codex", cwd=".", permissions=mode)
+            self.assertEqual(result["launch_permissions"], codex_permissions.describe(mode))
+            self.assertEqual(shlex.split(self.launch.await_args.args[0]), ["codex", *flags])
+            self.assertEqual(self.n.start_permissions["codex"].value, "full")
+            command = self.n._with_options("codex resume " + CHAT[6:], MODEL, "high", False, permissions=mode)
+            self.assertEqual(tmux._codex_resume_thread(command, "codex-resume-" + CHAT[6:]), CHAT)
+            self.assertFalse(tmux._codex_resume_thread(command + " --last", "codex-resume-" + CHAT[6:]))
+        with self.assertRaises(ValueError):
+            await self.n.rpc_launch("codex", cwd=".", permissions="bad --flag")
+        self.assertEqual(self.n._with_options("claude"), "claude")
+        self.pane.side_effect = [None, dict(PANE, id="tmux:%2")]
+        await self.n.rpc_resolve_conversation(CHAT, resume=True)
+        self.assertEqual(shlex.split(self.launch.await_args.args[0]),
+                         ["codex", "resume", CHAT[6:], *codex_permissions.FLAGS["full"]])
+
     async def test_launch_and_resume_override_without_mutating_cli_configuration(self):
         await self.n.rpc_launch("codex", cwd=".", fast=False)
         self.assertEqual(shlex.split(self.launch.await_args.args[0]), ["codex", "-c", "service_tier=default"])
@@ -83,6 +111,9 @@ class Restart(unittest.IsolatedAsyncioTestCase):
                 self.n._with_options(cmd, fast=value)
 
     async def test_local_command_requests_are_explicit_and_keep_the_existing_sandbox(self):
+        self.n.start_permissions = {"codex": launch_permissions.StartPermissions(
+            Path(self.enterContext(tempfile.TemporaryDirectory())), "codex")}
+        self.n.start_permissions["codex"].save("full")
         with self.assertRaises(ValueError):
             await self.n.rpc_restart_conversation(PANE["id"], CHAT, command_requests=True)
         self.n.codex_command_requests = True

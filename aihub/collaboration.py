@@ -2,7 +2,7 @@
 
 A task message carries a return address. Keep it usable through guidance in the
 same task and verified conversation. Never infer a caller from a pane name or a
-message on another task. Persist routing metadata, never a copy of the messages.
+message on another task. Keep the routing journal separate from indexed message bodies.
 """
 from __future__ import annotations
 
@@ -20,20 +20,22 @@ import time
 
 from aiohttp.web import HTTPException
 
-from . import task_rules
+from . import relay_messages, task_rules
 from .calls import Refused, _unescape, check_isolated_text
 from .codex_history import redact_credentials
 from .file_claims import FileClaims
 from .transcripts import MAX_TEXT
-from .task_chats import CONVERSATION_AGENTS, TaskChatConflict, TaskChats, _binding, sharing
+from .task_chats import (CONVERSATION_AGENTS, TaskChatConflict, TaskChatUnavailable, TaskChats,
+                         _binding, prompt_handle, sharing)
 
 LOG = logging.getLogger(__name__)
 ISSUES = {"blocked", "expired", "uncertain"}
 PENDING = {"waiting", "queued"}
 ACTIVE = PENDING | {"sending", "delivering", "confirming"}
-ADDRESS = re.compile(r"task:(T-\d+):(@[\w-]+):[0-9a-f]{16}(?P<link>[0-9a-f]{12})?(?P<roster>[0-9a-f]{12})")
+ADDRESS = relay_messages.ADDRESS
 CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 TTL = 30 * 60
+WORK_CHECKPOINT = 5 * 60
 
 
 def _digest(text):
@@ -49,7 +51,7 @@ def _identity(row):
     return {k: row[k] for k in keys}
 
 
-def _exchange_turn(page, marker, agent, *, isolated=False):
+def _exchange_turn(page, marker, agent, *, isolated=False, steers=()):
     """Bind an answer to one question, even if another turn has started meanwhile."""
     messages = page.get("messages") or []
     users = [(i, m.get("text", "").replace("\r\n", "\n").strip())
@@ -61,13 +63,27 @@ def _exchange_turn(page, marker, agent, *, isolated=False):
         raise Refused("Multiple copies of the same question found. Check the task history.")
     start, prompt = matches[0]
     question = re.split(r"\n\s*\\?\[AIHub relay\\?\]", prompt.partition("\n")[2], maxsplit=1)[0].strip()
-    end = next((i for i, _ in users if i > start), len(messages))
+
+    def is_answer(m, moved):
+        return (m.get("role") == "assistant" and m.get("phase") != "commentary"
+                and (agent != "codex" or m.get("phase") == "final_answer")
+                and (agent != "claude" or not moved or m.get("stop_reason", "end_turn") == "end_turn"))
+
+    # A verified Steer can be a separate user row within the same native
+    # execution. Consume its receipt once, in order, never past a final answer.
+    end, cursor, accepted = len(messages), start + 1, iter(steers)
+    for i, text in users:
+        if i <= start:
+            continue
+        expected = next(accepted, None)
+        if (not expected or _digest(_unescape(text)) != expected
+                or any(is_answer(m, moved=True) for m in messages[cursor:i])):
+            end = i
+            break
+        cursor = i + 1
     moved = end < len(messages)
     last = messages[end - 1]
-    if (last.get("role") != "assistant" or last.get("phase") == "commentary"
-            or agent == "codex" and last.get("phase") != "final_answer"
-            or agent == "claude" and moved and last.get("stop_reason", "end_turn") != "end_turn"
-            or not moved and page.get("state") != "idle"):
+    if not is_answer(last, moved) or (not moved and page.get("state") != "idle"):
         return question, "", moved
     answer = CONTROL.sub("", last.get("text", "").replace("\r\n", "\n")).strip()
     if answer and isolated:
@@ -95,22 +111,30 @@ def _link(task, member):
 def _roster(others, task):
     # A handle reassigned to another chat or re-added after unlinking is a different target.
     rows = []
+    stored = {r["id"]: r for r in TaskChats._stored(task)}
     for m in others:
         link = _link(task, m)
-        entry = (m["handle"], m["id"], m["node"], m["session"])
+        # A verified wake changes the tmux number, not the conversation or task link.
+        pane = stored.get(m["id"], {}).get("roster_session") or m["session"]
+        entry = (m["handle"], m["id"], m["node"], pane)
         rows.append(entry + (link,) if link else entry)
     return hashlib.sha256(json.dumps(sorted(rows)).encode()).hexdigest()[:12]
 
 
-def _address(task, me, others=(), *, link=""):
+def _address(task, me, others=(), *, link="", agent=None):
     # Existing members retain their original 28-hex addresses until unlinked.
-    return f"task:{task['id']}:{me}:{secrets.token_hex(8)}{link}{_roster(others, task)}"
+    return f"task:{task['id']}:{prompt_handle(me, agent)}:{secrets.token_hex(8)}{link}{_roster(others, task)}"
+
+
+def _address_handle(address):
+    # Normalize only for member lookup. Proof of origin always uses the exact issued address.
+    return "@" + address[2].removeprefix("@")
 
 
 def collaboration_note(task, me, others):
     if me.get("isolation_id"):
         return ""
-    source = _address(task, me["handle"], others, link=_link(task, me))
+    source = _address(task, me["handle"], others, link=_link(task, me), agent=me.get("agent"))
     return f" Return address {source}."
 
 
@@ -119,10 +143,12 @@ class Collaboration:
         self.hub = hub
         self.chats = hub.task_chats
         self.file = data / "task-exchanges.json"
+        self.messages = relay_messages.Messages(data)
+        self.pending_messages = {}
         self.claims = FileClaims(hub.root, data / "file-claims.json")
         self.items = []
         self.observed = {}
-        self.checks = {}  # transient receipt handles only, no question or answer on disk
+        self.checks = {}  # transient receipt handles only
         self.starting: dict[str, asyncio.Event] = {}
         self._preview_key = secrets.token_bytes(32)
         self.wake = asyncio.Event()
@@ -146,8 +172,38 @@ class Collaboration:
         x["queue_seq"] = 1 + max((y.get("queue_seq", 0) for y in self.items), default=0)
 
     def _enqueue(self, x):
+        x["queued_at"] = int(time.time())
         self._number(x)
         self._set(x, "queued", "Waiting for a safe input window.")
+
+    def _expire_if_due(self, x):
+        """Work, waiting for a safe send window and receipt checks have separate clocks."""
+        if x["status"] not in PENDING:
+            return False
+        queued = x["status"] == "queued"
+        since = x.get("queued_at" if queued else "last_work_at", x.get("retry_at", x["created"]))
+        if time.time() < since + TTL:
+            return False
+        detail = ("Reply ready, but no safe delivery window opened within 30 minutes." if queued else
+                  "No verified work or final reply for 30 minutes. Open details to check for a late reply.")
+        self._set(x, "expired", detail)
+        return True
+
+    def _working(self, x):
+        """Called only with a verified busy pane still working on the exact question."""
+        now = int(time.time())
+        if now - x.get("last_work_at", x["created"]) < WORK_CHECKPOINT:
+            return
+        task = self._check(x)
+        x["last_work_at"] = now
+        if now - x["created"] >= TTL:
+            x["detail"] = "Still working on the original request. Delivery starts when the reply is ready."
+        self._save()
+        if task.get("project") and not x.get("isolated"):
+            try:
+                self.claims.renew_work(task, x["recipient"]["id"], x["id"])
+            except (OSError, ValueError):
+                LOG.warning("Could not renew file reservations for an active exchange")
 
     def _ahead(self, x):
         for y in self.items:
@@ -194,27 +250,108 @@ class Collaboration:
     @staticmethod
     def redact(text):
         # Don't give a teammate the return address when they read a shared transcript.
-        return ADDRESS.sub("[task address]", text)
+        return re.sub(r"msg:[a-f0-9]{24}\b", "[task message]", ADDRESS.sub("[task address]", text))
 
-    def _exchanges(self, task):
+    def display_messages(self, task, row, page):
+        # An inline Gemini reply has no reference file. Its persisted fingerprint
+        # binds the entire header, body and address to the original task and chat.
+        replies = {}
+        if row["agent"] == "agy" and not row.get("isolation_id"):
+            for x in self.items:
+                if (x.get("reply_digest") and self._belongs(x, task)
+                        and x["sender"] == _identity(dict(row, session=x["sender"]["session"]))):
+                    replies[self._header(x, True)] = x["reply_digest"]
+        return self.messages.display(task, row, page, inline_replies=replies)
+
+    async def read_message(self, tid, member, ctx):
+        """Resolve a notice through the existing read_member tool, even for cached MCP clients."""
+        policy = ctx["policy"]
+        if ctx.get("node") or not policy.node_ok("mac") or not {"read", "send"} <= policy.allow:
+            raise Refused("Use the receiving local task agent to read a message.")
+        key = member.removeprefix("msg:")
+        if ready := self.pending_messages.get(key):
+            try:
+                await asyncio.wait_for(ready.wait(), 55)
+            except TimeoutError:
+                raise Refused("This assignment is still being linked. Retry after startup.") from None
+        self.chats._require_sharing(tid)
+        record = self.messages.load(tid, key)
+        row = await self.chats._member(tid, record["member"])
+        if self._isolated(row, tid) or row["node"] != "mac":
+            raise Refused("This member cannot read shared task messages.")
+        if ctx.get("caller") and await self.hub.calls.resolve_caller(ctx["caller"]) != ("mac", row["session"]):
+            raise Refused("The local caller does not match the recipient.")
+        _, _, page = await self._read(row)
+        if page.get("has_more") and not any(m.get("role") == "user" and member in (m.get("text") or "")
+                                            for m in page.get("messages") or []):
+            _, _, page = await self._read(row, limit=5000)
+        task = self.chats._require_sharing(tid)
+        self._check_owner(task, row)
+        # Some clients have no caller header. Require the exact native user turn in the
+        # bound conversation, including its original address, rather than trusting an ID.
+        if self._isolated(row, tid):
+            raise Refused("The recipient's isolation changed.")
+        for m in reversed(page.get("messages") or []):
+            prompt = m.get("text") or ""
+            if m.get("role") != "user" or member not in prompt:
+                continue
+            verified = self.messages.verified_notice(record, task, row, prompt)
+            if not verified:
+                continue
+            envelope, guidance = verified
+            address = self._prompt_address(envelope)
+            if address and address[1] == tid and address["link"] == row.get("relay_link"):
+                origin = {"id": None, "task": tid, "born": task.get("created"), "project": task.get("project"),
+                          "sender": _identity(row), "source": address[0], "from": _address_handle(address)}
+                # Treat appended guidance exactly like an unmarked later user turn.
+                if guidance and self._shared_elsewhere(origin):
+                    continue
+                if self._same_task_turns(origin, page, notice=m)[0]:
+                    return {"kind": record["kind"], "text": record["text"]}
+        raise Refused("Cannot verify this message in the receiving task chat.")
+
+    def _exchanges(self, task, *, members=False):
         if not sharing(task):
             return []
         keys = ("id", "from", "to", "status", "detail", "created", "updated")
-        items = [dict({k: x[k] for k in keys}, direction=_direction(x), dismissed=bool(x.get("dismissed")))
-                 for x in self.items if self._belongs(x, task)]
+        items, seen = [], set()
+        for x in self.items:
+            if not self._belongs(x, task) or x["id"] in seen:
+                continue
+            seen.add(x["id"])
+            item = dict({k: x[k] for k in keys}, direction=_direction(x), dismissed=bool(x.get("dismissed")))
+            if members:
+                # Preserve the original assignment even during a reply. A handle can
+                # be renamed or reused, so never reconstruct old IDs from today's roster.
+                for side in ("sender", "recipient"):
+                    identity = x.get(side)
+                    if isinstance(identity, dict):
+                        for field in ("id", "agent"):
+                            value = identity.get(field)
+                            if isinstance(value, str) and value:
+                                item[f"{side}_{field}"] = value
+            items.append(item)
         # Keep live relays visible, even after retrying an older dismissed exchange.
         for item in items:
             if item["detail"] == "The sender left the original task context. Read the answer in the task.":
                 item["detail"] = "An earlier task check blocked this reply. Review the original exchange."
             elif item["detail"] == "The answering agent moved to a different turn.":
                 item["detail"] = "A newer turn started before delivery. Review the original exchange."
+            elif item["status"] == "expired" and item["detail"] == "No confirmed delivery within 30 minutes.":
+                item["detail"] = "The earlier 30-minute limit elapsed. Open details to check for a late reply."
         return items
 
     def view(self, task):
         if not sharing(task):
             return {"exchanges": [], "claims": [], "conflicts": []}
-        return {"exchanges": sorted(self._exchanges(task), key=lambda item: item["status"] not in ACTIVE)[:25],
-                **self.claims.view(task)}
+        rows = self._exchanges(task, members=True)
+        visible = sorted(rows, key=lambda item: item["status"] not in ACTIVE)[:25]
+        result = {"exchanges": visible, **self.claims.view(task)}
+        # Reuse the visible rows for small tasks. The map can show older routes
+        # without widening the retry UI or fetching any private conversations.
+        if len(rows) > len(visible):
+            result["flow_exchanges"] = [{k: v for k, v in row.items() if k != "detail"} for row in rows]
+        return result
 
     @staticmethod
     def _belongs(x, task):
@@ -247,11 +384,30 @@ class Collaboration:
         self._save()
         return {"ok": True}
 
+    def record_steer(self, tid, row, text, *, attachment_digest=None):
+        """Only confirmed user steers for this exact assignment can extend its answer."""
+        task = self.hub.tasks.get(tid)
+        if not sharing(task) or relay_messages._ROUTING.search(_unescape(task_rules.without_lead_guidance(text, tid))):
+            return
+        digest = attachment_digest if attachment_digest is not None else _digest(_unescape(text))
+        if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
+            return
+        for x in self.items:
+            if (x["status"] == "waiting" and self._belongs(x, task) and not x.get("isolated")
+                    and x["recipient"] == _identity(row)):
+                x.setdefault("steers", []).append(digest)
+                self._save()
+                return
+
     def _turn(self, x, page):
-        return _exchange_turn(page, self._header(x), x["recipient"]["agent"], isolated=x.get("isolated"))
+        if any(m.get("role") == "user" and "msg:" in m.get("text", "")
+               and _unescape(m["text"]).startswith(self._header(x)) for m in page.get("messages") or []):
+            page = self.messages.display(self._check(x, preview=True), x["recipient"], page)
+        return _exchange_turn(page, self._header(x), x["recipient"]["agent"],
+                              isolated=x.get("isolated"), steers=x.get("steers", ()))
 
     async def _review(self, x):
-        """Resolve the original messages on demand. No message bodies or review tokens on disk."""
+        """Resolve the original messages on demand. Review tokens are never stored."""
         self._check(x, preview=True)
         _, state, recipient = await self._history(x, sender=False)
         question, answer, moved = self._turn(x, recipient)
@@ -355,6 +511,11 @@ class Collaboration:
         return bool(row.get("isolation_id")) or state is not None
 
     async def _origin(self, source, ctx, *, question, spawn=False, memory=False):
+        task, row, member, source, _ = await self._verified_origin(source, ctx, question=question, spawn=spawn,
+                                                                  memory=memory)
+        return task, row, member, source
+
+    async def _verified_origin(self, source, ctx, *, question, spawn=False, memory=False):
         address = ADDRESS.fullmatch(source) if isinstance(source, str) else None
         pol = ctx["policy"]
         need = {"read", "tasks"} if memory else {"read", "send"}
@@ -367,11 +528,13 @@ class Collaboration:
                 await asyncio.wait_for(ready.wait(), 55)
             except TimeoutError:
                 raise Refused("The new task member is still starting. Retry after it is linked.") from None
-        tid, handle = address[1], address[2]
+        tid, handle = address[1], _address_handle(address)
         task = self.chats._require_sharing(tid)
         members = await self.chats.participants(tid, node_allowed=lambda n: n == "mac")
 
         async def member(name):
+            if not address[2].startswith("@") and not name.startswith("@"):
+                name = "@" + name
             matches = [m for m in members if m["handle"] == name]
             if len(matches) != 1:
                 raise Refused("The task member is missing or ambiguous.")
@@ -384,25 +547,37 @@ class Collaboration:
             return {**row, "handle": name}
 
         row = await member(handle)
+        if row["agent"] != "agy" and not address[2].startswith("@"):
+            raise Refused("Use the exact address from this chat.")
         if self._isolated(row, tid):
             raise Refused("Isolated members may only use their private file tools and authorized memory lookups.")
         if address["link"] != row.get("relay_link"):
             raise Refused("This task link changed. Use the address from the newly linked chat.")
-        # Only a handle-based delivery depends on the original roster. Starting a second
-        # sibling does not redirect a question, but still needs the exact current address.
-        if question and not spawn:
-            roster = _roster((m for m in members if m["id"] != row["id"]), task)
-            if address["roster"] != roster:
-                raise Refused("Task membership changed. Ask again from a fresh task message.")
         if ctx.get("caller") and await self.hub.calls.resolve_caller(ctx["caller"]) != ("mac", row["session"]):
             raise Refused("The MCP caller does not match the return address.")
         origin = {"id": None, "task": tid, "born": task.get("created"), "project": task.get("project"),
                   "sender": _identity(row), "source": source, "from": handle}
         _, _, page = await self._history(origin, sender=True)
+        current = self._question_source(page) if question else None
+        if question and not spawn:
+            # Replies can interleave with human guidance in either order. Only
+            # the task note in this conversation supplies the actual roster.
+            if current is None and row.get("lead") is True:
+                current = self._lead_followup(task, origin, page)
+                if not current and page.get("has_more") and len(page.get("messages") or []) < 5000:
+                    _, _, page = await self._read(row, limit=5000)
+                    current = self._lead_followup(task, origin, page)
+                if current:
+                    address = current
+                    origin["source"] = source = current[0]
+            if not current:
+                raise Refused("No verified user request for this delegation. Nothing was sent. "
+                              "Continue any independently authorized work. Do not reroute or repeat the assignment.")
+            if address["roster"] != _roster((m for m in members if m["id"] != row["id"]), task):
+                raise Refused("Task membership changed. Ask again from a fresh task message.")
         if not self._same_task_turns(origin, page, files=not question)[0]:
             raise Refused("Cannot verify this address in the same task and chat. Use the latest task address.")
         if question:
-            current = self._question_source(page)
             if not current or current.groups() != address.groups() or (spawn and current[0] != source):
                 raise Refused("Use the current task's address for questions to a teammate.")
             source = current[0]
@@ -410,7 +585,63 @@ class Collaboration:
         if not self._belongs(origin, current_task):
             raise Refused("The original task changed.")
         self._check_owner(current_task, row)
-        return current_task, row, member, source
+        return current_task, row, member, source, page
+
+    def _lead_followup(self, task, origin, page):
+        """Find separate user guidance and verified replies since the latest task note."""
+        guided, replies = False, set()
+        for m in reversed(page.get("messages") or []):
+            if m.get("role") != "user":
+                continue
+            raw = _unescape(m.get("text", "").replace("\r\n", "\n")).strip()
+            prompt = task_rules.without_lead_guidance(raw, origin["task"])
+            address = self._prompt_address(prompt)
+            if prompt.startswith("[AIHub reply "):
+                if (not address or address[1] != origin["task"]
+                        or _address_handle(address) != origin["from"]
+                        or (address["link"] or "") != origin["sender"].get("relay_link", "")):
+                    return None
+                header = prompt.partition("\n")[0]
+                match = next((x for x in self.items if x["status"] in ("delivered", "confirming", "delivering")
+                              and self._belongs(x, task) and x["sender"] == origin["sender"]
+                              and self._header(x, True) == header), None)
+                if not match:
+                    return None
+                # Gemini can log the reply and subsequent human input as a single
+                # turn. Only the part *after* the exact issued envelope counts.
+                digest = match.get("reply_digest") or match.get("busy_digest")
+                if not digest and match["status"] != "delivered":
+                    return None
+                if digest and _digest(raw) != digest:
+                    parts = relay_messages._gemini_parts(raw) if origin["sender"]["agent"] == "agy" else None
+                    if not parts or _digest(parts[0]) != digest or self._shared_elsewhere(origin):
+                        return None
+                    guided = True
+                replies.add(address[0])
+            elif prompt.startswith(("[AIHub question ", "[AIHub discussion ", "[AIHub call ",
+                                    "[AIHub continuation ", "[AIHub handoff")):
+                return None
+            elif address:
+                # The reply's source can be several turns old. Never revive it
+                # or reuse its per-recipient idempotency key for this newer turn.
+                if (not replies or not guided
+                        or address[1] != origin["task"] or _address_handle(address) != origin["from"]
+                        or (address["link"] or "") != origin["sender"].get("relay_link", "")
+                        or f"[AIHub task context: {origin['task']}]" not in prompt):
+                    return None
+                source = origin["source"]
+                if source != address[0] and source not in replies:
+                    # A lead may copy the roster suffix incorrectly. Require its
+                    # exact task, handle, request nonce and link. The caller then
+                    # checks the original note's roster against live membership.
+                    roster_at = address.start("roster")
+                    if (not address["link"] or len(source) != len(address[0])
+                            or source[:roster_at] != address[0][:roster_at]):
+                        return None
+                return address
+            elif prompt and ("[AIHub " not in prompt or "[AIHub guidance " in prompt):
+                guided = True
+        return None
 
     @staticmethod
     def _question_source(page):
@@ -462,7 +693,7 @@ class Collaboration:
                 return True
         return False
 
-    def _same_task_turns(self, x, page, *, files=False):
+    def _same_task_turns(self, x, page, *, files=False, notice=None):
         """Walk back to the original scoped request inside the verified native conversation."""
         tid, newer, unmarked = x["task"], False, False
         for m in reversed(page.get("messages") or []):
@@ -470,6 +701,10 @@ class Collaboration:
                 continue
             prompt = _unescape(m.get("text", "")).strip()
             address = self._prompt_address(prompt)
+            # An indexed read has already matched this exact user turn, task link and
+            # native chat. The pane can change after resume and old exchanges age out.
+            if m is notice:
+                return not (unmarked and self._shared_elsewhere(x)), newer
             if prompt.startswith(("[AIHub question ", "[AIHub reply ")):
                 # A reverse question has its own return address. Verify its actual target,
                 # not the roster hash in its footer. Never relay the same reply twice.
@@ -487,9 +722,9 @@ class Collaboration:
             tags = re.findall(r"\[AIHub task (?:context: )?(T-\d+)\]|"
                               r"\[AIHub guidance \w+\] Continue the same task (T-\d+)", prompt)
             if any((context or guidance) != tid for context, guidance in tags) or (
-                    address and (address[1], address[2]) != (tid, x["from"])):
+                    address and (address[1], _address_handle(address)) != (tid, x["from"])):
                 return False, False
-            if address and address[0] == x["source"]:
+            if notice is None and address and address[0] == x["source"]:
                 return not (unmarked and self._shared_elsewhere(x)), newer
             newer = True
             if not tags and not address:
@@ -526,7 +761,7 @@ class Collaboration:
                 or not isinstance(wait, bool) or preset not in CONVERSATION_AGENTS):
             raise Refused("Choose a local CLI preset with task delegation enabled.")
         if (not isinstance(text, str) or not text.strip() or CONTROL.search(text.replace("\r\n", "\n"))
-                or ADDRESS.search(_unescape(text))):
+                or len(text) > MAX_TEXT or ADDRESS.search(_unescape(text))):
             raise Refused("Provide the assignment in plain text. Pass the task address separately.")
         task, parent, _, _ = await self._origin(source, ctx, question=True, spawn=True)
         tid = task["id"]
@@ -558,23 +793,29 @@ class Collaboration:
             if any(m["handle"] == me["handle"] for m in members):
                 raise Refused("This member name is already in use.")
             name = f"{tid.lower()}-{preset}-{secrets.token_hex(8)}"
-            address = _address(task, me["handle"], members, link=me["relay_link"])
+            address = _address(task, me["handle"], members, link=me["relay_link"], agent=preset)
             files = "编辑前用 task_files(source=本地址) claim，完成后 release。" if task.get("project") else ""
             # Keep the task marker first, even for a synchronous [AIHub call] with a nested call_id.
             # The task view and task_brief both show the assignment after the Task file line.
             task_file = os.path.relpath(root / task["rel"], cwd)
             scope = "限本项目及本次委派。" + ("" if header else task_rules.ASSIGNMENT_NOTE)
+            content = text.strip().replace("\r\n", "\n")
+            ref = self.messages.prepare(conn, tid, preset, self.redact(content))
             prompt = (f"[AIHub task {tid}] [{name}]\n\n{header}Task file: {task_file}\n"
-                      f"Scope: {scope}\n\n{text.strip()}\n\n"
-                      f"[AIHub task context: {tid}] {me['handle']} | {parent['handle']} 委派\n"
+                      f"Scope: {scope}\n\n{ref.notice if ref else content}\n\n"
+                      f"[AIHub task context: {tid}] {prompt_handle(me['handle'], preset)} | "
+                      f"{prompt_handle(parent['handle'], preset)} 委派\n"
                       f"{files} Return address {address}.")
             if len(prompt) > MAX_TEXT:
                 raise Refused("Shorten the assignment so the complete address fits in the native chat log.")
             ready = self.starting[address] = asyncio.Event()
+            if ref:
+                self.pending_messages[ref.key] = ready
             try:
                 if conn.info.get("launch_prompts"):
                     self.hub.launch_prompts.check_project(task, str(cwd), preset, subfolder=True)
                 pane = await self.hub.launch("mac", preset, str(cwd), prompt, name=name)
+                options = {"launch_permissions": pane["launch_permissions"]} if "launch_permissions" in pane else {}
                 if conn.info.get("launch_prompts"):
                     pane = await self.hub.launch_prompts.wait(task, pane, name, preset, str(cwd))
                     recheck()
@@ -590,11 +831,15 @@ class Collaboration:
                        for r in self.chats._stored(current)):
                     raise Refused("This conversation already belongs to the task.")
                 row.update(preset=preset, started=int(time.time()), briefed=True, relay_link=me["relay_link"])
+                if ref:
+                    self.messages.save(ref, current, row, prompt)
                 self.chats._save_member(tid, row)
                 self.hub.changed()
-                return dict(node="mac", session=row["session"], id=row["session"], task=tid, handle=me["handle"])
+                return dict(node="mac", session=row["session"], id=row["session"], task=tid, handle=me["handle"], **options)
             finally:
                 self.starting.pop(address, None)
+                if ref:
+                    self.pending_messages.pop(ref.key, None)
                 ready.set()
 
         return await self.hub.calls.ask(dict(a, session=""), caller, launch_child=launch)
@@ -620,8 +865,18 @@ class Collaboration:
         raise Refused("Cannot verify the new member's task message. Check its terminal before retrying.")
 
     async def files(self, a, ctx):
-        task, row, _, _ = await self._origin(a.get("source"), ctx, question=False)
-        result = self.claims.change(task, row, a.get("action"), a.get("paths"))
+        task, row, _, _, page = await self._verified_origin(a.get("source"), ctx, question=False)
+        exchange = ""
+        if a.get("action") == "claim":
+            # An older valid return address can still be used after guidance. Only
+            # attach a lease to the question actually open in this exact chat.
+            last = next((m.get("text", "") for m in reversed(page.get("messages") or [])
+                         if m.get("role") == "user"), "")
+            marker = _unescape(last.strip().partition("\n")[0]).strip()
+            exchange = next((x["id"] for x in self.items
+                             if x["status"] in {"sending", "waiting"} and self._belongs(x, task)
+                             and x["recipient"] == _identity(row) and self._header(x) == marker), "")
+        result = self.claims.change(task, row, a.get("action"), a.get("paths"), exchange=exchange)
         self.hub.changed()
         return result
 
@@ -652,8 +907,102 @@ class Collaboration:
         if x.get("isolated") and not reply:
             return f"[AIHub question {x['id']}]"
         a, b = x["from"], x["to"]
+        if x.get("plain_reply" if reply else "plain_question"):
+            a, b = a.removeprefix("@"), b.removeprefix("@")
         pair = f"{b} → {a}" if reply else f"{a} → {b}"
         return f"[AIHub {'reply' if reply else 'question'} {x['id']} · {x['task']} · {pair}]"
+
+    def _lead_request(self, sender, source, page):
+        """Separate lead instructions within one verified task address, never on a relay alone."""
+        guidance, before = [], set()
+        if sender.get("lead") is not True:
+            return "", before
+        tid = ADDRESS.fullmatch(source)[1]
+        for m in reversed(page.get("messages") or []):
+            if m.get("role") != "user":
+                continue
+            prompt = relay_messages._prompt(m.get("text", ""))
+            address = self._prompt_address(prompt)
+            if address and address[0] == source:
+                break
+            if prompt.startswith("[AIHub reply "):
+                # _verified_origin already verified the envelope and task link.
+                parts = relay_messages._gemini_parts(prompt) if sender["agent"] == "agy" else None
+                if parts:
+                    digest = _digest(parts[0])
+                    if any((x.get("reply_digest") or x.get("busy_digest")) == digest for x in self.items):
+                        guidance.append(parts[1])
+                if guidance:
+                    before.add(prompt.partition("\n")[0])
+            else:
+                text = task_rules.without_lead_guidance(prompt, tid)
+                if text and "[AIHub " not in text:
+                    guidance.append(text)
+        return (_digest(json.dumps(guidance, ensure_ascii=False)) if guidance else "", before)
+
+    async def _wake_recipient(self, task, sender, recipient, source, ctx, *, request=None):
+        idle = getattr(self.hub, "idle_sessions", None)
+        if not idle or not idle.sleeping(task, recipient):
+            return recipient, False
+        if self._isolated(recipient, task["id"]):
+            raise Refused("An isolated agent cannot resume as a regular task member.")
+        await idle.wake(task, recipient, ctx)
+        # A resume can take seconds. Recheck the originating turn, member handle
+        # and link after the await, before allowing any text into the new pane.
+        latest, caller, member, current, page = await self._verified_origin(source, ctx, question=True)
+        resumed = await member(recipient["handle"])
+        if (current != source or _identity(caller) != _identity(sender)
+                or request is not None and self._lead_request(caller, current, page)[0] != request
+                or _identity(resumed) != _identity(dict(recipient, session=resumed["session"]))
+                or task.get("created") != latest.get("created") or task.get("project") != latest.get("project")):
+            raise Refused("Task or conversation changed during wake. Nothing was sent.")
+        return resumed, True
+
+    async def wake_agent(self, args, ctx):
+        policy = ctx["policy"]
+        if (set(args) not in ({"source", "member"}, {"id", "member"}) or ctx.get("node")
+                or not all(isinstance(v, str) and v.strip() for v in args.values())
+                or not policy.node_ok("mac") or not policy.tool_ok("wake_agent")):
+            raise Refused("Use a task address or ID and one member handle with start permission.")
+        if "id" in args:
+            # A local client can wake the first member of a fully sleeping task.
+            # No prompt, arbitrary command or replacement launch is accepted.
+            task = self.chats._require_sharing(args["id"])
+            info = await self.chats._find(task["id"], args["member"])
+            _, row, _ = self.chats._stored_cli(task["id"], info["id"])
+            if row["node"] != "mac" or self._isolated(row, task["id"]):
+                raise Refused("Choose a non-isolated local member.")
+            self._check_owner(task, row)
+            woke = self.hub.idle_sessions.sleeping(task, row)
+            if woke:
+                await self.hub.idle_sessions.wake(task, row, ctx)
+            self.chats._require_sharing(task["id"])
+            current = await self.chats._member(task["id"], row["id"])
+            if _identity(current) != _identity(dict(row, session=current["session"])):
+                raise Refused("Task membership changed while waking the conversation.")
+            row = dict(current, handle=info["handle"])
+        else:
+            task, sender, member, source = await self._origin(args["source"], ctx, question=True)
+            row = await member(args["member"])
+            if row["binding"] == sender["binding"] or self._isolated(row, task["id"]):
+                raise Refused("Choose a different, non-isolated task member.")
+            row, woke = await self._wake_recipient(task, sender, row, source, ctx)
+        _, state, session = await self.chats._live(row)
+        return {"member": row["handle"], "task": task["id"], "session": session,
+                "state": state, "woken": woke, "sent": False}
+
+    def active_count(self):
+        return sum(x["status"] in ACTIVE for x in self.items)
+
+    def _check_assignment(self, sender, recipient):
+        for x in self.items:
+            if x["status"] not in ACTIVE:
+                continue
+            if x["recipient"]["binding"] == sender["binding"]:
+                raise Refused("Finish the incoming assignment before delegating. No question was sent.")
+            if recipient["binding"] in (x["sender"]["binding"], x["recipient"]["binding"]):
+                raise Refused("That member already has an outstanding exchange. No question was sent.")
+        self.hub.calls.check_capacity()
 
     async def ask(self, a, ctx):
         if a.get("node") != "mac" or a.get("wait") is not False or a.get("preset") or a.get("call_id"):
@@ -662,36 +1011,54 @@ class Collaboration:
         text = a.get("text")
         if not isinstance(text, str) or not text.strip() or len(text) > 6000 or CONTROL.search(text.replace("\r\n", "\n")):
             raise Refused("Use 1–6000 characters of plain text.")
-        task, sender, member, source = await self._origin(source, ctx, question=True)
+        task, sender, member, source, origin = await self._verified_origin(source, ctx, question=True)
         recipient = await member(target)
+        target = recipient["handle"]
         if recipient["binding"] == sender["binding"]:
             raise Refused("Choose another task member.")
         isolated = self._isolated(recipient, task["id"])
         if isolated:
             check_isolated_text(text, a)
+        request, before = self._lead_request(sender, source, origin)
+
+        def duplicate():
+            for x in self.items:
+                if (x["source"] != source
+                        or x["recipient"] != _identity(dict(recipient, session=x["recipient"]["session"]))):
+                    continue
+                # Before request fingerprints existed, only a later instruction
+                # after this member's delivered reply proves the request is new.
+                if "request_key" in x:
+                    if request and x["request_key"] != request and x["status"] != "uncertain":
+                        continue
+                elif x["status"] == "delivered" and self._header(x, True) in before:
+                    continue
+                return {"id": x["id"], "status": x["status"], "duplicate": True,
+                        "note": "This request was already assigned to this member. No new message was sent."}
+
+        if previous := duplicate():
+            return previous
+        # Do not wake a sleeping member when there is no slot to dispatch to it.
+        self._check_assignment(sender, recipient)
+        recipient, _ = await self._wake_recipient(task, sender, recipient, source, ctx, request=request)
         conn, state, page = await self._read(recipient)
+        if previous := duplicate():
+            return previous
         if state != "idle" or page.get("state") != "idle" or self._reserved(recipient):
             raise Refused("That member is not idle. No question was sent.")
-        previous = next((x for x in self.items if x["source"] == source and x["recipient"] == _identity(recipient)), None)
-        if previous:
-            return {"id": previous["id"], "status": previous["status"], "duplicate": True}
-        active = [x for x in self.items if x["status"] in ACTIVE]
-        if (any(x["recipient"]["binding"] == recipient["binding"] or x["recipient"]["binding"] == sender["binding"]
-                or x["sender"]["binding"] == recipient["binding"] for x in active)
-                or len(active) + sum(not c.internal for c in self.hub.calls.active.values()) >= self.hub.calls.max_concurrent):
-            raise Refused("The agent is waiting on another exchange or the concurrency limit was reached.")
+        # A concurrent request can take the last slot during wake or read.
+        self._check_assignment(sender, recipient)
         x = {"id": "q" + secrets.token_hex(6), "task": task["id"], "born": task.get("created"),
              "project": task.get("project"), "sender": _identity(sender), "recipient": _identity(recipient),
              "from": sender["handle"], "to": target, "created": int(time.time()), "source": source,
-             "isolated": isolated, "direction": "question"}
+             "isolated": isolated, "direction": "question", "request_key": request}
         self._check(x)
         content = text.strip().replace("\r\n", "\n")
         if isolated:
             content = self.hub.isolation.outgoing(recipient["node"], recipient["session"], content,
                                                   binding=recipient["binding"])
         self.items.insert(0, x)
-        body = self._header(x) + "\n" + content + self._footer(x, reply=False)
-        receipt = await self._post(x, recipient, conn, body, reply=False)
+        receipt = await self._post(x, recipient, conn, content, reply=False, page=page)
         result = {"id": x["id"], "status": x["status"], "detail": x["detail"],
                   "note": "最终答复按就绪顺序自动回传，可继续工作，勿轮询。"}
         if receipt:
@@ -707,7 +1074,7 @@ class Collaboration:
                     "Use a short plain-text summary. Submit files through isolated review.")
         handle = x["from"] if reply else x["to"]
         target = x["sender" if reply else "recipient"]
-        source = _address({"id": x["task"]}, handle, link=target.get("relay_link", ""))
+        source = _address({"id": x["task"]}, handle, link=target.get("relay_link", ""), agent=target["agent"])
         note = "仅供参考，核实后按用户要求继续。" if reply else task_rules.CALL_NOTE
         if newer:
             note = "延迟回复仅供参考，以用户最新要求为准。核实后使用，不重复执行，不恢复暂停或已被取代的工作。"
@@ -718,17 +1085,39 @@ class Collaboration:
         return self.chats._busy(row) or any(c.target == (row["node"], row["session"])
                                            for c in self.hub.calls.active.values())
 
-    async def _post(self, x, row, conn, text, *, reply, user_digest=""):
+    async def _post(self, x, row, conn, content, *, reply, page, user_digest="", newer=False):
         # This transition, the on-disk record and reservation happen without yielding.
         if reply and (x["status"] != "queued" or self._ahead(x)):
             return
-        self._check(x)
+        task = self._check(x)
         if self._reserved(row):
             if not reply:
                 self._set(x, "blocked", "Recipient is busy.")
             return
         key = row["node"], row["session"]
+        direct = x.get("isolated") or (page.get("session") or {}).get("mcp_missing")
+        ref = None if direct else self.messages.prepare(
+            conn, x["task"], row["agent"], self.redact(content), reply=reply)
+        if ref:
+            content = ref.notice
+        elif reply and len(content) > 3500:
+            author = prompt_handle(x["to"], row["agent"])
+            content = content[:3400] + f'\n… Read the complete answer via read_member(id="{x["task"]}", member="{author}").'
+        # Journal each leg separately. An old question can receive a new-format reply
+        # after an upgrade. Neither its original marker nor its receipt may change.
+        if row["agent"] == "agy":
+            x["plain_reply" if reply else "plain_question"] = True
+        text = self._header(x, reply) + "\n" + content + self._footer(x, reply, newer=newer)
+        if ref:
+            try:
+                self.messages.save(ref, task, row, text)
+            except (OSError, Refused):
+                self._set(x, "blocked", "Could not store the task message. Nothing was sent.")
+                return
         options = {}
+        if reply and row["agent"] == "agy":
+            # Retain only the fingerprint when the transient busy receipt expires.
+            x["reply_digest"] = _digest(_unescape(text))
         if reply and user_digest:
             options.update(queue_reply=True, user_digest=user_digest)
             # Commit the exact envelope fingerprint before a paste. Even if the service
@@ -747,6 +1136,8 @@ class Collaboration:
         if not isinstance(ident, str) or not re.fullmatch("[0-9a-f]{32}", ident):
             ident = None
         outcome = result.get("delivery") if isinstance(result, dict) else None
+        if ref and outcome == "not_attempted" and not ident:
+            self.messages.discard(ref)
         if options and not (outcome == "delivered" and result.get("ok") is True
                             or outcome == "not_attempted" and not ident):
             detail = ("Submitted to the CLI queue. Waiting for a matching chat entry." if outcome == "queued"
@@ -829,9 +1220,12 @@ class Collaboration:
                 for msg in reversed(page.get("messages") or []):
                     if msg.get("role") == "user":
                         text = msg.get("text") or ""
-                        if x["busy_digest"] in (_digest(text), _digest(_unescape(text))):
+                        if relay_messages.receipt_matches(text, x["busy_digest"], _digest,
+                                                          gemini_queue=x["sender"]["agent"] == "agy"):
                             self._set(x, "delivered")
                             return
+        except TaskChatUnavailable:
+            pass  # Still observe the original receipt until its deadline. Never resend.
         except (Refused, FileNotFoundError, ValueError):
             expired = True
         except (OSError, HTTPException, TimeoutError):
@@ -861,17 +1255,27 @@ class Collaboration:
                 return
         if x["status"] not in PENDING:
             return
-        if time.time() >= x.get("retry_at", x["created"]) + TTL:
-            self._set(x, "expired", "No confirmed delivery within 30 minutes.")
+        if x["status"] == "queued" and self._expire_if_due(x):
             return
         try:
             task = self._check(x)
             if self.hub.runner.phase_for(task) or "mac" not in self.hub.nodes:
+                self._expire_if_due(x)
                 return
             _, state, page = await self._history(x, sender=False)
             if x["status"] not in PENDING:
                 return
-            _, answer, moved = self._turn(x, page)
+            if self.chats.reserves(x["recipient"]["node"], x["recipient"]["session"]):
+                # The CLI may log a Steer just before the RPC returns its receipt.
+                return
+            question, answer, moved = self._turn(x, page)
+            if (x["status"] == "waiting" and question and not moved and state == "busy"
+                    and page.get("state") in {"busy", "idle"} and not (page.get("session") or {}).get("native_side")):
+                self.observed.pop(x["id"], None)
+                self._working(x)
+                return
+            if self._expire_if_due(x):
+                return
             if moved and not answer:
                 raise Refused("The answering agent moved on without a verified final answer.")
             if not answer or (not moved and state != "idle"):
@@ -891,7 +1295,10 @@ class Collaboration:
                 self._defer(x, "Waiting for the previous reply to be confirmed.")
                 return
             conn, state, page = await self._history(x, sender=True)
-            if x["status"] != "queued":
+            if x["status"] != "queued" or self._expire_if_due(x):
+                return
+            if (page.get("session") or {}).get("native_side"):
+                self._defer(x, "Waiting for the sender to exit the native side chat.")
                 return
             if state not in ("busy", "idle") or state != page.get("state") or self._reserved(sender):
                 self._defer(x, "Waiting for a safe input window.")
@@ -915,17 +1322,20 @@ class Collaboration:
                 return
             if self.hub.runner.phase_for(self._check(x)):
                 return
-            if len(answer) > 3500:
-                answer = answer[:3400] + f'\n… Read the complete answer via read_member(id="{x["task"]}", member="{x["to"]}").'
             delayed = newer or moved or bool(x.get("attempt")) or state == "busy"
-            text = self._header(x, True) + "\n" + self.redact(answer) + self._footer(x, True, newer=delayed)
-            await self._post(x, sender, conn, text, reply=True, user_digest=user_digest)
+            await self._post(x, sender, conn, self.redact(answer), reply=True, page=page,
+                             user_digest=user_digest, newer=delayed)
+        except TaskChatUnavailable:
+            # Native sessions can briefly be undiscoverable after a reconnect.
+            # Keep the original TTL and require two fresh answer samples.
+            self.observed.pop(x["id"], None)
+            self._expire_if_due(x)
         except (Refused, FileNotFoundError, ValueError) as exc:
             if x["status"] in PENDING:
                 self._set(x, "blocked", str(exc) if isinstance(exc, Refused) else "Member or shared task unavailable.")
         except (OSError, HTTPException, TimeoutError):
-            # Read-only polling may resume after a transient outage. Never repeat a write.
-            return
+            self.observed.pop(x["id"], None)
+            self._expire_if_due(x)
 
     async def _poll(self):
         # Each chat has one writer. An unrelated slow terminal must not delay another's send.

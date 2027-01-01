@@ -37,8 +37,13 @@ class CompactNotes(unittest.TestCase):
                 self.assertNotEqual(first, second)
                 for msg in (first, second):
                     self.assertEqual(len(msg.strip().splitlines()), 2)
-                    self.assertLessEqual(len(msg.strip()), 165)
-                    self.assertIn("主控 " + me["handle"], msg)
+                    self.assertLessEqual(len(msg.strip()), 195)
+                    self.assertIn("ask_agent 派本任务队友", msg)
+                    self.assertIn("内置子代理仅兜底", msg)
+                    name = me["handle"] if me["agent"] != "agy" else "gemini"
+                    self.assertIn("主控 " + name, msg)
+                    if me["agent"] == "agy":
+                        self.assertNotIn("@", msg)
                     self.assertIn("更新进度", msg)
                     self.assertIn("get_task", msg)
                     self.assertNotIn("aihub.task_status", msg)
@@ -47,8 +52,18 @@ class CompactNotes(unittest.TestCase):
                     self.assertEqual(strip_task_notes("继续" + msg), "继续")
                     self.assertEqual(codex_history._user_text("继续" + msg), "继续")
                     addr = Collaboration._prompt_address(msg)
-                    self.assertEqual((addr[1], addr[2], addr["link"]), ("T-0002", me["handle"], me["relay_link"]))
+                    self.assertEqual((addr[1], addr[2], addr["link"]), ("T-0002", name, me["relay_link"]))
                 me.pop("lead")
+
+    def test_lone_lead_and_role_only_member(self):
+        me = dict(self.team[0], lead=True)
+        self.assertIn("ask_agent", self.chats.context_note(self.task, me, []))
+        self.assertNotIn("ask_agent", self.chats.context_note(self.task, me, [], update=False))
+        self.team[0]["role"] = "leader"
+        self.assertNotIn("ask_agent", self.note())
+        self.team[0]["lead"] = True
+        self.task["context_sharing"] = "off"
+        self.assertNotIn("ask_agent", self.note())
 
     def test_no_tools_or_address_on_wait_and_no_peers_when_sharing_off(self):
         waiting = self.note(update=False)

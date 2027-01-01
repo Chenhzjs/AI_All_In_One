@@ -1,16 +1,19 @@
 """Publish one current copy of a shared artifact, without retaining old versions."""
 from __future__ import annotations
 
+import hashlib
 import os
 import secrets
 import stat
 import threading
+import unicodedata
 from contextlib import ExitStack, suppress
 from pathlib import Path
 
 from .artifacts import _folder
 
 _uploads = threading.Lock()
+_UNCHECKED = object()
 
 
 def _current(folder, name):
@@ -23,12 +26,46 @@ def _current(folder, name):
     return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mode & 0o777
 
 
-def replace_artifact(root: Path, rel: str, content: bytes, *, require_existing: bool = False) -> bool:
-    """Atomically upload under artifacts/. Return True when replacing an existing file."""
+def _parts(rel):
     parts = rel.split("/") if isinstance(rel, str) else []
     if (not 2 <= len(parts) <= 64 or parts[0] != "artifacts"
-            or any(not p or p.startswith(".") or not p.isprintable() or "\\" in p or ":" in p for p in parts)
-            or not isinstance(content, (bytes, bytearray))):
+            or any(not p or p.startswith(".") or not p.isprintable() or "\\" in p or ":" in p for p in parts)):
+        raise ValueError("Choose a file in the shared artifacts folder.")
+    return parts
+
+
+def check_upload(root: Path, directory: str, names: list[str]):
+    """Pin the folder while checking every destination, before publishing any file."""
+    if not names:
+        raise ValueError("Choose files to upload.")
+    keys = set()
+    for name in names:
+        if _parts(f"{directory}/{name}")[-1] != name:
+            raise ValueError("Choose a filename without directories.")
+        key = unicodedata.normalize("NFC", name).casefold()
+        if key in keys:
+            raise ValueError(f"Duplicate filename in this upload: {name}")
+        keys.add(key)
+    try:
+        with ExitStack() as stack:
+            folder = stack.enter_context(_folder(None, root))
+            for part in directory.split("/"):
+                folder = stack.enter_context(_folder(folder, part))
+            expected = {name: _current(folder, name) for name in names}
+    except FileNotFoundError:
+        expected = dict.fromkeys(names)
+    except OSError:
+        raise ValueError("Check the shared folder and file permissions.") from None
+    # A confirmation only covers the same batch and the same destination versions.
+    stamp = hashlib.sha256(repr((directory, expected)).encode()).hexdigest()
+    return expected, stamp
+
+
+def replace_artifact(root: Path, rel: str, content: bytes, *, require_existing: bool = False,
+                     expected=_UNCHECKED) -> bool:
+    """Atomically upload under artifacts/. Return True when replacing an existing file."""
+    parts = _parts(rel)
+    if not isinstance(content, (bytes, bytearray)):
         raise ValueError("Choose a file in the shared artifacts folder.")
     if os.name != "posix":
         raise ValueError("Atomic artifact uploads require a POSIX hub.")
@@ -44,6 +81,8 @@ def replace_artifact(root: Path, rel: str, content: bytes, *, require_existing: 
                 folder = stack.enter_context(_folder(folder, part))
             name = parts[-1]
             old = _current(folder, name)
+            if expected is not _UNCHECKED and expected != old:
+                raise ValueError("The file changed during upload. Check the latest version.")
             if require_existing and old is None:
                 raise ValueError("This artifact no longer exists. Refresh the list.")
             temp = ".upload-" + secrets.token_hex(12)

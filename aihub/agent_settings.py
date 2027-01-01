@@ -9,7 +9,9 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -30,6 +32,24 @@ FALLBACK = {
 }
 _TAIL = 256 * 1024
 AGY_MODEL = re.compile(r"gemini-[a-z0-9][a-z0-9._-]{0,72}")
+AGY_NO_SURVEY = ("--settings", '{"showFeedbackSurvey":false}')
+AGY_PROGRESS_NAME = r"aihub-progress-[0-9a-f]{12}"
+_AGY_PROGRESS_PROFILE = """---
+name: {name}
+description: Report brief milestones during long AIHub tasks.
+mainAgent: true
+subagent: false
+model: inherit
+inheritMcp: true
+inheritCustomizations: true
+---
+
+# AIHub 任务进度
+
+长任务开始时简述方向。在完成关键阶段、遇到阻碍或改变方案时，用一两句中文向用户说明进展和下一步，随后继续执行。持续工作约 60 秒没有发言时，在下一次能发言且有新信息时补充一次。进度写在工具调用前的公开回复正文中，无需调用工具汇报，也不要为此结束本轮或等待确认。
+简单任务直接回答。旁问、圆桌讨论、只需最终结果或指定输出格式的请求遵守原要求。不要逐条复述工具调用、展示内部思考或重复刷屏。
+"""
+
 # Agent CLIs a node may add as presets by itself (auto_presets): name -> how to install it, shown when missing.
 KNOWN_AGENTS = {
     "claude": "npm install -g @anthropic-ai/claude-code",
@@ -47,9 +67,49 @@ def _help_text(command: str) -> str:
     """`<agent binary> --help` (only the preset's own binary; cached for the node's lifetime)."""
     try:
         argv = shlex.split(command)[:1] + ["--help"]
-        return subprocess.run(argv, capture_output=True, text=True, timeout=10).stdout
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=10)
+        # Antigravity prints its flag list on stderr.
+        return result.stdout or result.stderr
     except (OSError, ValueError, subprocess.SubprocessError):
         return ""
+
+
+def _agy_progress_profile(data: Path) -> str:
+    """Keep user edits. Use an installation-specific name to avoid workspace agent collisions."""
+    marker = data / "agy-progress-name"
+    if marker.is_symlink():
+        raise ValueError("Invalid Gemini profile marker")
+    if not marker.exists():
+        with marker.open("x", encoding="ascii") as out:
+            out.write("aihub-progress-" + secrets.token_hex(6) + "\n")
+    name = marker.read_text(encoding="ascii").strip()
+    if not re.fullmatch(AGY_PROGRESS_NAME, name):
+        raise ValueError("Invalid Gemini profile name")
+    folder = Path.home() / ".gemini" / "config" / "agents"
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    profile = folder / (name + ".md")
+    if folder.is_symlink() or profile.is_symlink():
+        raise ValueError("Invalid Gemini agent directory or profile")
+    if not profile.exists():
+        with profile.open("x", encoding="utf-8") as out:
+            out.write(_AGY_PROGRESS_PROFILE.format(name=name))
+    if not profile.is_file() or not profile.stat().st_size:
+        raise ValueError("Missing Gemini agent profile")
+    return name
+
+
+def agy_interactive_preset(binary: str, data: Path | None = None) -> str:
+    """Select a progress profile only for managed sessions. Never change the CLI default."""
+    flags = _help_text(shlex.quote(binary))
+    args = [binary]
+    if re.search(r"(?m)^\s*--settings\s", flags):
+        args.extend(AGY_NO_SURVEY)
+    if data is not None and re.search(r"(?m)^\s*--agent\s", flags):
+        try:
+            args.extend(["--agent", _agy_progress_profile(data)])
+        except (OSError, ValueError) as exc:
+            logging.getLogger(__name__).warning("Gemini progress profile unavailable (%s)", type(exc).__name__)
+    return shlex.join(args)
 
 
 @lru_cache(maxsize=8)

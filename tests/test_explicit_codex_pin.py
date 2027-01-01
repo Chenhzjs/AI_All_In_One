@@ -71,6 +71,15 @@ class ExplicitCodexPin(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await tmux.codex_server_owner(busy, self.meta))
         self.assertFalse((await self.node._conversation_pane(self.meta))["conversation_alive"])
 
+    async def test_permissions_keep_the_exact_prompt_and_writer_check(self):
+        command = self.table[42][1].replace("codex ", "codex --sandbox danger-full-access --ask-for-approval never "
+                                            "-m demo[1] -c model_reasoning_effort=high -c service_tier=default ")
+        self.table[42] = (1, command)
+        self.assertTrue((await self.node._conversation_pane(self.meta))["conversation_alive"])
+        for other in (command.replace("Finish.", "Changed."), command.replace("never", "invalid")):
+            self.table[42] = (1, other)
+            self.assertFalse((await self.node._conversation_pane(self.meta))["conversation_alive"])
+
     async def test_never_accept_a_preview_match_or_ambiguous_launch(self):
         command = self.table[42][1]
         for other in (command.replace("Finish.", "Changed."), "sh -c " + command, command.replace("Phase 2", "Phase 3")):

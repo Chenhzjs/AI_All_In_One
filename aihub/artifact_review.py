@@ -162,11 +162,11 @@ class ArtifactReview:
             count += len(ids)
         return count
 
-    def view(self, items, tasks, *, refresh=False):
+    def view(self, items, tasks, *, refresh=False, schedule=True):
         refresh = refresh and time.monotonic() >= self._retry_after
         selected = set()
         total = 0
-        reviewing = unavailable = False
+        reviewing = unavailable = unreviewed = False
         pending = {}
         for project, key, files, rows in _groups(items, tasks):
             total += len(files)
@@ -179,16 +179,20 @@ class ArtifactReview:
                     pending[project] = self._pending[project]
             elif not refresh and key in self._failed:
                 unavailable = True
+            elif not schedule and not _valid(ids, len(files)):
+                unreviewed = True
             elif refresh or not _valid(ids, len(files)):
                 pending[project] = (key, rows)
                 reviewing = True
-        self._pending = pending
+        if schedule:
+            self._pending = pending
         if refresh and pending:
             self._retry_after = time.monotonic() + 10
         if pending and not self._closed and (self._worker is None or self._worker.done()):
             self._worker = asyncio.create_task(self._run())
         return {"items": [item for item in items if item["rel"] in selected], "total": total,
-                "status": "reviewing" if reviewing else "unavailable" if unavailable else "ready"}
+                "status": ("reviewing" if reviewing else "unavailable" if unavailable else
+                           "unreviewed" if unreviewed else "ready")}
 
     async def _run(self):
         while self._pending:

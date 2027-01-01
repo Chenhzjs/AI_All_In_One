@@ -228,7 +228,10 @@ async function run(browser, phone) {
     await page.click('#tl-close');
     await page.click('[data-tp-older]');
     await text('#tp-chat','Saved line 0');
+    messages.push('Last reply after disconnect');
+    await page.evaluate(() => { TP.pages.get('gpt').checkedAt = 0; });
     await poll();
+    await text('#tp-chat','Last reply after disconnect');
     await text('#tp-chat','Saved line 0');
     await page.click(card+' summary');
     assert(await page.locator(card+' a').isHidden());

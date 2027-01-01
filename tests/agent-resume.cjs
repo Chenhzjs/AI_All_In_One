@@ -15,6 +15,7 @@ async function run(browser, phone) {
   page.setDefaultTimeout(5500);
   const agents = ['codex','agy','claude'];
   const node = {name:'mac',os:'macos',hostname:'fixture',workspace:'/test',tmux:true,gui:[],presets:agents,resume_all_folders:true,
+    codex_start_permissions:true, codex_default_permissions:'full',
     agent_options:Object.fromEntries(agents.map(agent=>[agent,{agent,models:[agent+'-model'],efforts:agent==='agy'?[]:['high']}]))};
   const record = (agent, id, title, running=null) => ({
     node:'mac',agent,path:'/test/history/'+agent+' '+id+'.jsonl',conversation:agent+':00000000-0000-4000-8000-'+String(id).padStart(12,'0'),
@@ -30,6 +31,7 @@ async function run(browser, phone) {
   const responses = {
     '/api/nodes':[node],'/api/sessions':sessions,'/api/hub':{network:false,desktop_apps:false},'/api/tasks':[],
     '/api/projects':[{title:'Demo',slug:'demo',rel:'projects/demo',tasks:0,open:0}],
+    '/api/task-exchanges':{items:[],total:0},
     '/api/calls':{active:[],recent:[]},'/api/fs':{items:[]},'/api/settings/translation':{enabled:false},
     '/api/handoffs':[], '/api/stats':[], '/api/shares':{spaces:[],nodes:[]}
   };
@@ -160,6 +162,7 @@ async function run(browser, phone) {
       await page.waitForFunction(()=>document.querySelectorAll('#new-history input[type=radio]').length===1);
       await history.getByText(item.title).waitFor();
       await radio.check();
+      assert.equal((await history.locator('.resume-hint').textContent()).includes('Full Access'), !item.running);
       assert(await dialog.evaluate(d=>d.scrollWidth<=d.clientWidth+1));
       await submit.click();
       await expectChat(id);

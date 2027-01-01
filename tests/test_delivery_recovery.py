@@ -101,6 +101,15 @@ class DeliveryRecovery(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await self.check(result))["enter_count"], 2)
                 self.paste.assert_awaited_once()
 
+    async def test_lost_claude_registration_on_final_recovery_sample_cancels_retry(self):
+        self.reset("claude")
+        owner = ("100", 102)
+        with patch.object(tmux, "claude_relay_owner", side_effect=[owner, owner, owner, None]) as verify:
+            self.assertEqual((await self.send())["delivery"], "unknown")
+        self.assertEqual(verify.await_count, 4)
+        self.assertEqual(self.presses, 1)
+        self.paste.assert_awaited_once()
+
     async def test_empty_pre_paste_frame_then_render_then_one_enter(self):
         self.show_on_paste = False
         self.receipt_on_key = 1

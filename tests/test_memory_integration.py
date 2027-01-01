@@ -103,13 +103,18 @@ class MemoryIntegration(unittest.IsolatedAsyncioTestCase):
         for f in files:
             f.write_text("Example")
         with patch("aihub.artifact_review._classify", AsyncMock(return_value=[1])) as classify:
-            self.assertEqual((await http(self, route))["status"], "reviewing")
+            self.assertEqual((await http(self, route))["status"], "unreviewed")
+            classify.assert_not_awaited()
+            self.assertIsNone(self.hub.artifact_review._worker)
+            self.assertEqual((await http(self, route + "/review", {}))["status"], "reviewing")
             await self.hub.artifact_review._worker
             result = await http(self, route)
             self.assertEqual(result["total"], 2)
             self.assertEqual(len(result["items"]), 1)
             self.assertIn("report-2025-01-03.pdf", [r["name"] for r in classify.await_args.args[0]])
             classify.return_value = []
+            self.assertEqual((await http(self, route + "/review", {}))["status"], "ready")
+            self.hub.artifact_review._retry_after = 0  # Simulate the manual review cooldown expiring.
             self.assertEqual((await http(self, route + "/review", {}))["status"], "reviewing")
             await self.hub.artifact_review._worker
             self.assertEqual((await http(self, route))["items"], [])

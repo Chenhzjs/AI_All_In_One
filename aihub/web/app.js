@@ -3,9 +3,12 @@
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const LS = { get(k, d) { try { return localStorage.getItem(k) ?? d; } catch { return d; } }, set(k, v) { try { localStorage.setItem(k, v); } catch {} } };
+const narrowTasks = matchMedia("(max-width: 900px)");
+const taskModeKey = () => narrowTasks.matches ? "aihub.mobileBoard" : "aihub.board";
+const preferredTaskMode = () => LS.get(taskModeKey(), narrowTasks.matches ? "list" : "board");
 const state = {
   nodes: [], sessions: [], tasks: [], projects: [], handoffs: [], stats: [], memory: [],
-  route: "", cur: null, project: LS.get("aihub.project", ""), mode: LS.get("aihub.board", "board"),
+  route: "", cur: null, project: LS.get("aihub.project", ""), mode: preferredTaskMode(),
   taskId: null, panel: null, taskPanelExpanded: false, ptab: "comments", states: {}, openTools: new Set(), keysOn: false, read: null, lastKey: "",
   sessionTaskId: "", sessionTaskMemberId: "", sessionTaskExplicitMember: false, taskTimeline: null,
   taskPanelEpoch: 0, sessionReadView: "", sessionReadTicket: 0,
@@ -15,6 +18,8 @@ const state = {
 
 /* ---------- icons (24px, stroke) ---------- */
 const P = {
+  usage: "M3 3v18h18M8 16v-5M13 16V5M18 16V8",
+  refreshUsage: "M20 11a8 8 0 1 0-2 6M20 4v7h-7",
   discuss: "M9 4a3 3 0 1 0 6 0 3 3 0 0 0-6 0M2 17a3 3 0 1 0 6 0 3 3 0 0 0-6 0M16 17a3 3 0 1 0 6 0 3 3 0 0 0-6 0M3 12a9 9 0 0 1 4-7.5M17 4.5a9 9 0 0 1 4 7.5M9 20.5a9 9 0 0 0 6 0",
   crown: "M3 6l5 4 4-7 4 7 5-4-2 11H5L3 6M6 21h12",
   pause: "M8 5v14M16 5v14",
@@ -74,6 +79,9 @@ const sid = (s) => `/api/nodes/${encodeURIComponent(s.node)}/sessions/${encodeUR
 const sameS = (a, b) => a && b && a.id === b.id && a.node === b.node;
 const fmtSize = (n) => n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`;
 const fsUrl = (rel) => "/fs/" + rel.split("/").map(encodeURIComponent).join("/");
+let fileReadId = 0;
+const freshFileQuery = () => "?v=" + Date.now().toString(36) + "-" + ++fileReadId;
+const freshFileUrl = rel => fsUrl(rel) + freshFileQuery();
 const sessHash = (n, id, task = "", participant = "") => `#s/${encodeURIComponent(n)}/${encodeURIComponent(id)}${task ? "?task=" + encodeURIComponent(task) : ""}${task && participant ? "&participant=" + encodeURIComponent(participant) : ""}`;
 const taskDetailHash = (id) => `#tasks?task=${encodeURIComponent(id)}`;
 const taskPageHash = (id) => `#t/${encodeURIComponent(id)}`;
@@ -179,10 +187,33 @@ const PRANK = { high: 0, medium: 1, low: 2 };
 const agentsRunning = () => state.sessions.filter((s) => !s.error && s.is_agent);
 const sessState = (s) => state.states[s.node + "|" + s.id] || s.state || "idle";
 
-// Keep a stable pane number visible even for identical agents in the same project.
-function runningName(s) {
-  return [agentInfo(s).label, s.kind === "tmux" && s.id.replace(/^tmux:/, "")].filter(Boolean).join(" ");
+function memberTerminal(m) {
+  const pane = /^tmux:(%\d+)$/.exec(m.session || "");
+  return agentInfo(m).label + (pane ? " " + pane[1] : "");
 }
+function memberName(m) {
+  if (m.handle || m.custom_label) return m.handle || m.custom_label;
+  // Auto-generated pane labels are long and often share the same prefix.
+  const generated = /^(?:aihub-task-|(?:codex|claude|agy)-c\d+-|t-\d+-)/i;
+  return m.label && !generated.test(m.label) && m.label !== agentInfo(m).label ? m.label : memberTerminal(m);
+}
+function memberDisplay(m) {
+  return [memberName(m), m.role].filter(Boolean).join(" · ");
+}
+function memberMarkup(m) {
+  return esc(memberName(m)) + (m.role ? `<span class="agent-role"> · ${esc(m.role)}</span>` : "");
+}
+
+// A role is local to its task. Never borrow an alias from an unrelated binding.
+function runningIdentity(s) {
+  const identities = s.task_identities || {};
+  const [view, id] = state.route.split("/");
+  const task = view === "s" ? state.sessionTaskId : ["t", "discuss"].includes(view) ? id : "";
+  const keys = Object.keys(identities);
+  const scope = keys.includes(task) ? task : keys.length === 1 ? keys[0] : "";
+  return { ...identities[scope], task: scope, agent: s.agent, session: s.id };
+}
+const runningName = s => memberDisplay(runningIdentity(s));
 function runningTasks(s) {
   const ids = new Set(s.task_ids || []);
   for (const t of state.tasks) if (t.assignee_node === s.node && t.assignee_session === s.id) ids.add(t.id);
@@ -220,6 +251,7 @@ async function api(path, opts = {}) {
     const error = new Error((body && body.error) || body || r.statusText);
     error.status = r.status;
     error.delivery = body?.delivery;
+    error.upload = body?.upload;
     throw error;
   }
   if (body?.memory_status === "active") toast("Saved to Memory");
@@ -230,12 +262,13 @@ async function api(path, opts = {}) {
 }
 const send = (method, path, data) => api(path, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(data) });
 const post = (p, d) => send("POST", p, d);
-function toast(msg, bad = false) {
+function toast(msg, bad = false, pending = false) {
   const t = document.createElement("div");
   t.className = "toast" + (bad ? " bad" : "");
-  t.innerHTML = ic(bad ? "alert" : "check") + `<span>${esc(msg)}</span>`;
+  t.innerHTML = ic(bad ? "alert" : pending ? "clock" : "check") + `<span>${esc(msg)}</span>`;
   $("#toasts").append(t);
-  setTimeout(() => t.remove(), bad ? 6000 : 3200);
+  setTimeout(() => t.remove(), bad || pending ? 6000 : 3200);
+  return t;
 }
 
 /* ---------- markdown ---------- */
@@ -279,7 +312,7 @@ function fileLink(path, dir) {
   return filePreviewHash(stack.join("/"), fragment);
 }
 
-function inline(s, dir = null) {
+function inline(s, dir = null, images = null) {
   // Format plain text only. Never run emphasis or URL matching over generated attributes.
   const tokens = [];
   const save = html => "\u0000" + (tokens.push(html) - 1) + "\u0000";
@@ -288,21 +321,33 @@ function inline(s, dir = null) {
     .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
     .replace(/(^|[^*\w])\*([^*\n]+)\*(?=[^*\w]|$)/g, "$1<em>$2</em>")
     .replace(/~~([^~\n]+)~~/g, "<del>$1</del>");
-  function anchor(target, label) {
+  function anchor(target, label, embed = false) {
     if (/^https?:\/\//i.test(target)) {
       let url;
       try { url = new URL(target); } catch { return null; }
       return '<a href="' + esc(url.href) + '" target="_blank" rel="noopener noreferrer">' + label + '</a>';
     }
-    const url = fileLink(target, dir);
-    if (url) return '<a href="' + esc(url) + '" data-workspace-link>' + label + '</a>';
-    return null;
+    // Never fetch a remote image. Gemini files need an exact, server-issued
+    // reference from this reply. Workspace images keep their normal preview.
+    const ref = images && Object.hasOwn(images, target) && images[target];
+    const signed = typeof ref === "string" && ref.startsWith("/api/chat-image?");
+    const url = signed ? ref : fileLink(target, dir);
+    if (!url) return null;
+    const rel = signed ? new URLSearchParams(ref.split("?")[1]).get("name")
+      : new URLSearchParams(url.slice("#preview?".length)).get("path");
+    if (rel && /\.(png|jpe?g|gif|webp)$/i.test(rel)) {
+      const name = base(rel), src = signed ? ref : fsUrl(rel);
+      return `<a class="md-picture${embed ? " embedded" : ""}" href="${esc(url)}" ${signed ? "data-chat-image" : "data-workspace-link"} title="${esc(name)}">
+        <img src="${esc(src)}" loading="lazy" decoding="async" alt=""><span>${label || esc(name)}</span></a>`;
+    }
+    if (signed) return null;
+    return '<a href="' + esc(url) + '" data-workspace-link>' + label + '</a>';
   }
   s = String(s).replaceAll("\u0000", "�").replace(/`([^`\n]+)`/g, (_, c) => save("<code>" + esc(c) + "</code>"));
-  s = s.replace(/\[([^\]\n]+)\]\((<[^>\n]+>|(?:[^()\n]|\([^()\n]*\))+)\)/g, (all, label, raw) => {
+  s = s.replace(/(!?)\[([^\]\n]*)\]\((<[^>\n]+>|(?:[^()\n]|\([^()\n]*\))+)\)/g, (all, bang, label, raw) => {
     const target = raw.trim().replace(/\s+"[^"]*"$/, "").replace(/^<(.+)>$/, "$1");
     if (target.includes("\u0000")) return all;
-    const link = anchor(target, restore(style(label)));
+    const link = anchor(target, restore(style(label)) || esc(base(target)), !!bang);
     return link ? save(link) : save(restore(esc(all)));
   });
   s = s.replace(/(^|[\s(（：>。，、；！？])(https?:\/\/[^\s<>\u0000"。，、；！？）]+)/gi, (_, gap, raw) => {
@@ -318,28 +363,33 @@ const isTableSep = (l) => /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.te
 const cells = (l) => l.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
 const LIST = /^\s*([-*+]|\d+[.)])\s+/;
 const HARD_LINE_BREAK = /(?:^|[^\\])(?:\\\\)*\\$/;
-function md(src, dir = null) {
-  const format = s => inline(s, dir);
+function md(src, dir = null, images = null) {
+  const format = s => inline(s, dir, images);
   const L = String(src).replace(/\r/g, "").split("\n"), out = [];
   let i = 0;
-  const blockStart = (l, n) => /^\s*```/.test(l) || /^#{1,6}\s/.test(l) || LIST.test(l) || /^\s*>/.test(l) || (l.includes("|") && n !== undefined && isTableSep(n));
+  const fence = /^\s*(`{3,}|~{3,})\s*([\w+.#-]*)/;
+  const blockStart = (l, n) => fence.test(l) || /^#{1,6}\s/.test(l) || LIST.test(l) || /^\s*>/.test(l) || (l.includes("|") && n !== undefined && isTableSep(n));
   while (i < L.length) {
     const l = L[i]; let m;
-    if ((m = l.match(/^\s*```\s*([\w+.#-]*)/))) {
+    if ((m = l.match(fence))) {
+      const end = new RegExp("^\\s*" + m[1][0] + "{" + m[1].length + ",}\\s*$");
       const buf = []; i++;
-      while (i < L.length && !/^\s*```\s*$/.test(L[i])) buf.push(L[i++]);
+      while (i < L.length && !end.test(L[i])) buf.push(L[i++]);
       i++;
-      out.push(`<div class="code"><div class="code-h"><span>${esc(m[1] || "code")}</span><button type="button" data-copy>Copy</button></div><pre><code>${esc(buf.join("\n"))}</code></pre></div>`);
+      const diagram = m[2].toLowerCase() === "mermaid";
+      const tools = diagram ? `<button type="button" data-diagram-source>Source</button><button type="button" data-diagram-expand disabled>Expand</button>` : "";
+      const tag = diagram ? "markdown-diagram" : "div";
+      out.push(`<${tag} class="code${diagram ? " md-mermaid" : ""}"><div class="code-h"><span>${esc(m[2] || "code")}</span>${tools}<button type="button" data-copy>Copy</button></div>${diagram ? '<div class="diagram-stage">Rendering diagram…</div>' : ""}<pre${diagram ? " hidden" : ""}><code>${esc(buf.join("\n"))}</code></pre></${tag}>`);
     } else if ((m = l.match(/^(#{1,6})\s+(.*)$/))) { const n = Math.min(m[1].length + 1, 4); out.push(`<h${n}>${format(m[2])}</h${n}>`); i++; }
     else if (/^\s*([-*_])\s*\1\s*\1[\s\-*_]*$/.test(l)) { out.push("<hr>"); i++; }
-    else if (/^\s*>/.test(l)) { const buf = []; while (i < L.length && /^\s*>/.test(L[i])) buf.push(L[i++].replace(/^\s*>\s?/, "")); out.push(`<blockquote>${md(buf.join("\n"), dir)}</blockquote>`); }
+    else if (/^\s*>/.test(l)) { const buf = []; while (i < L.length && /^\s*>/.test(L[i])) buf.push(L[i++].replace(/^\s*>\s?/, "")); out.push(`<blockquote>${md(buf.join("\n"), dir, images)}</blockquote>`); }
     else if (l.includes("|") && i + 1 < L.length && isTableSep(L[i + 1])) {
       const head = cells(l); i += 2; const rows = [];
       while (i < L.length && L[i].includes("|") && L[i].trim()) rows.push(cells(L[i++]));
       out.push(`<table><thead><tr>${head.map((c) => `<th>${format(c)}</th>`).join("")}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((c) => `<td>${format(c)}</td>`).join("")}</tr>`).join("")}</tbody></table>`);
     } else if (LIST.test(l)) {
       const ordered = /^\s*\d/.test(l), items = [];
-      while (i < L.length && (LIST.test(L[i]) || (/^\s{2,}\S/.test(L[i]) && items.length))) {
+      while (i < L.length && !fence.test(L[i]) && (LIST.test(L[i]) || (/^\s{2,}\S/.test(L[i]) && items.length))) {
         if (LIST.test(L[i])) items.push([L[i].replace(LIST, "")]);
         else {
           const lines = items.at(-1), previous = lines.length - 1;
@@ -350,7 +400,8 @@ function md(src, dir = null) {
         }
         i++;
       }
-      const t = ordered ? "ol" : "ul"; out.push(`<${t}>${items.map((lines) => `<li>${lines.map(format).join("<br>")}</li>`).join("")}</${t}>`);
+      const t = ordered ? "ol" : "ul", start = ordered ? parseInt(l, 10) : 1;
+      out.push(`<${t}${start !== 1 ? ` start="${start}"` : ""}>${items.map((lines) => `<li>${lines.map(format).join("<br>")}</li>`).join("")}</${t}>`);
     } else if (!l.trim()) i++;
     else {
       const buf = [];
@@ -372,7 +423,7 @@ $("#login-form").onsubmit = async (e) => {
 };
 
 /* ---------- data ---------- */
-const ASYNC_PAGES = ["files", "memory", "artifacts", "handoffs", "history", "setup", "t", "discuss"];  // pages that update themselves
+const ASYNC_PAGES = ["files", "memory", "artifacts", "handoffs", "history", "setup", "t", "discuss", "usage"];  // pages that update themselves
 async function refresh() {
   loadTranslationSettings();
   const [nodes, sessions, tasks, projects, handoffs, stats, mem] = await Promise.all([
@@ -431,7 +482,7 @@ const LIVE_PAGES = {
   discuss: () => state.roundtable?.refresh(),
   setup: () => { const page = $("#setup-page"); if (page) loadMachineSetup(page); },
   handoffs: () => renderView(true), files: () => renderView(true), memory: () => renderView(true), artifacts: () => renderView(true),
-  t: () => { if (typeof renderTaskHeader === "function" && $("#tp")) { renderTaskHeader(); pollTaskPage(); } },
+  t: () => { if (typeof renderTaskHeader === "function" && $("#tp")) { renderTaskHeader(); requestTaskPoll(); } },
 };
 let liveRev = -1, liveTimer = 0, liveRedrawing = false, liveOwed = false;
 const liveBusy = () => $$("dialog[open]").length > 0 || /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName || "")
@@ -452,10 +503,32 @@ function liveRedraw() {
   try { redraw(); } finally { liveRedrawing = false; }
 }
 setInterval(() => { if (liveOwed && !liveBusy() && !document.hidden) { refresh().catch(() => {}); liveRedraw(); } }, 700);
+// A long-lived tab keeps executing its original scripts across deployments.
+// Offer a reload without interrupting a draft, a transfer or a terminal.
+function showUiUpdate() {
+  const note = document.createElement("div");
+  note.className = "toast";
+  note.setAttribute("role","status");
+  note.innerHTML = `<span>AIHub updated. Save drafts before reloading.</span>
+    <button class="btn ghost xs" type="button" data-ui-reload>Reload</button>
+    <button class="btn ghost xs" type="button" data-ui-later>Later</button>`;
+  $("[data-ui-reload]",note).onclick = () => location.reload();
+  $("[data-ui-later]",note).onclick = () => note.remove();
+  $("#toasts").append(note);
+  return note;
+}
 async function watchChanges() {
+  let uiRevision, update;
   for (;;) {
     try {
-      const { rev } = await api(`/api/changes?since=${liveRev}`);
+      const { rev, ui_revision } = await api(`/api/changes?since=${liveRev}`);
+      if (ui_revision && ui_revision !== uiRevision) {
+        if (uiRevision) {
+          update?.remove();
+          update = showUiUpdate();
+        }
+        uiRevision = ui_revision;
+      }
       if (liveRev >= 0 && rev !== liveRev) liveRefresh();
       liveRev = rev;
     } catch { await new Promise((resolve) => setTimeout(resolve, 5000)); }
@@ -531,8 +604,15 @@ function renderChrome() {
   $("#n-tasks").textContent = projTasks().filter((t) => t.status !== "done").length || "";
   const ag = agentsRunning();
   $("#n-agents").textContent = ag.length || "";
-  $("#nav-running").innerHTML = ag.slice().sort((a, b) => (b.activity || 0) - (a.activity || 0)).slice(0, 8).map((s) =>
-    `<a href="${sessHash(s.node, s.id)}" title="${esc([runningTaskLabel(s), s.node, s.name].filter(Boolean).join(" · "))}" class="${sameS(state.cur, s) && r === "s" ? "on" : ""}">${avatar(s, "xs")}<span class="nm">${esc(runningName(s))} <span class="muted">· ${esc(runningTasks(s)[0] || s.node)}</span></span><span class="sd ${sessState(s)}"></span></a>`).join("")
+  $("#nav-running").innerHTML = ag.slice().sort((a, b) => (b.activity || 0) - (a.activity || 0)).slice(0, 8).map((s) => {
+    const m = runningIdentity(s), ids = runningTasks(s);
+    const scope = m.task || (ids.length > 1 ? ids.length + " tasks" : ids[0]) || s.node;
+    const detail = [scope, m.handle && memberTerminal(m)].filter(Boolean).join(" · ");
+    const title = [memberDisplay(m), runningTaskLabel(s), s.node, s.name].filter(Boolean).join(" · ");
+    return `<a href="${sessHash(s.node, s.id)}" title="${esc(title)}" class="${sameS(state.cur, s) && r === "s" ? "on" : ""}">${avatar(s, "xs")}
+      <span class="nm"><span class="running-primary">${memberMarkup(m)}</span><small>${esc(detail)}</small></span>
+      <span class="sd ${sessState(s)}"></span></a>`;
+  }).join("")
     || `<div class="empty">No open sessions</div>`;
   const onTasks = r === "tasks";
   const gen = state.tasks.filter((t) => !t.project);
@@ -544,7 +624,15 @@ function renderChrome() {
   const att = ag.filter((s) => sessState(s) === "attention");
   $("#bell-n").textContent = att.length; $("#bell-n").classList.toggle("hidden", !att.length);
 }
-$("#nav-projects").addEventListener("click", (e) => { const a = e.target.closest("[data-setproj]"); if (a) { state.project = a.dataset.setproj; LS.set("aihub.project", state.project); } });
+$("#nav-projects").addEventListener("click", (e) => {
+  const a = e.target.closest("[data-setproj]");
+  if (!a || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+  e.preventDefault();
+  if (location.hash === "#tasks") return setProject(a.dataset.setproj);
+  state.project = a.dataset.setproj;
+  LS.set("aihub.project", state.project);
+  location.hash = "tasks";
+});
 function setProject(slug) { state.project = slug; LS.set("aihub.project", slug); renderChrome(); renderView(); }
 function closeMenus(except) {
   for (const m of ["#proj-menu", "#bell-menu", "#q-res"]) if (m !== except) $(m).classList.add("hidden");
@@ -643,21 +731,6 @@ $("#scrim").onclick = () => $("#app").classList.remove("nav-open");
 $("#nav").addEventListener("click", (e) => { if (e.target.closest("a")) $("#app").classList.remove("nav-open"); });
 
 /* ---------- router ---------- */
-function syncDashboardTabs(page) {
-  const tabs = $("#dashboard-tabs");
-  if (!tabs) return;
-  let hasCurrent = false;
-  for (const link of tabs.querySelectorAll("a")) {
-    const current = link.getAttribute("href") === "#" + page;
-    link.classList.toggle("on", current);
-    if (current) {
-      link.setAttribute("aria-current", "page");
-      hasCurrent = true;
-    } else link.removeAttribute("aria-current");
-  }
-  tabs.classList.toggle("hidden", !hasCurrent);
-}
-
 async function route() {
   const hash = location.hash;
   if (hash.startsWith("#preview?")) {
@@ -668,7 +741,13 @@ async function route() {
   }
   if (!hash.startsWith("#t/")) leaveTaskPage();
   state.roundtable?.dispose();
+  state.usage?.dispose();
+  state.usage = null;
   state.roundtable = null;
+  state.btw?.dispose();
+  state.btw = null;
+  state.taskTimeline?.flow?.dispose();
+  if (state.sessionTaskId) delete taskGroupRecord(state.sessionTaskId).flowData;
   state.taskTimeline?.history.dispose();
   state.taskTimeline = null;
   if (attachmentDialog.open && attachmentView?.scope.hash !== hash) attachmentDialog.close();
@@ -685,7 +764,6 @@ async function route() {
   }
   closeMenus();
   state.route = nextRoute;
-  syncDashboardTabs(nextRoute.split("/", 1)[0]);
   if (desktopTuiView && state.route !== `s/${desktopTuiView.session.node}/${desktopTuiView.session.id}`) clearDesktopTui();
   clearTimeout(state.poll);
   const isS = state.route.startsWith("s/");
@@ -747,10 +825,14 @@ async function route() {
       return;
     }
     if (!s) { toast("That session is no longer running.", true); location.hash = "agents"; return; }
-    closePanel(); openSession(s, priorTask !== state.sessionTaskId || priorMember !== state.sessionTaskMemberId,
-      params.get("tab") === "screen" && hasTerminal(s));
+    // Bare tmux links always lead to the live terminal. Task links still
+    // open their conversation unless they explicitly request a screen.
+    const tab = params.get("tab");
+    const initialTab = !hasTerminal(s) ? "" : !task ? (tab === "chat" ? "chat" : "screen")
+      : tab === "screen" ? "screen" : "";
+    closePanel(); openSession(s, priorTask !== state.sessionTaskId || priorMember !== state.sessionTaskMemberId, initialTab);
   } else {
-    if (["settings", "setup", "discuss"].includes(nextRoute.split("/")[0]) && state.panel) closePanel();
+    if (["settings", "setup", "discuss", "usage"].includes(nextRoute.split("/")[0]) && state.panel) closePanel();
     state.cur = null; renderView(); $("#view").scrollTop = 0;
     if (task && state.tasks.some((t) => t.id === task)) openTask(task);
   }
@@ -759,7 +841,7 @@ async function route() {
 window.addEventListener("hashchange", route);
 const PAGES = () => ({ "": pageDashboard, projects: pageProjects, tasks: pageTasks, agents: pageAgents, history: pageHistory, memory: pageMemory,
   handoffs: pageHandoffs, artifacts: pageArtifacts, files: pageFiles, settings: pageSettings, setup: pageSetup, t: pageTask, discuss: () => pageDiscuss(),
-  network: pageNetwork });
+  usage: () => pageUsage(), network: pageNetwork });
 function renderView(keepScroll) {
   const r = state.route.split("/")[0];
   if (r === "s") return;
@@ -774,6 +856,10 @@ function renderView(keepScroll) {
 }
 
 /* ---------- task board ---------- */
+narrowTasks.addEventListener("change", () => {
+  state.mode = preferredTaskMode();
+  if (state.route === "" || state.route === "tasks") renderView(true);
+});
 const isHumanPause = (t) => t.phase === "waiting_user" || t.phase === "continuation_uncertain";
 const acceptanceSourceLabel = (t) => t.acceptance_source === "self" ? "Self-checked"
   : t.acceptance_source === "independent" ? "Independently verified" : "";
@@ -817,8 +903,25 @@ function boardHTML(tasks, showProj, proj) {
       ${ts.map((t) => taskCard(t, showProj)).join("")}${ts.length ? "" : `<button class="addcard" data-add="${k}" ${proj !== undefined ? `data-addp="${esc(proj)}"` : ""}>+ Add a task</button>`}</div>`;
   }).join("")}</div>`;
 }
+function taskNeedsAttention(t) {
+  return t.status !== "done" && (isHumanPause(t) || t.status === "review" ||
+    ["blocked", "failed"].includes(t.result) || t.acceptance?.some(a => a.state === "fail"));
+}
+function taskFocusOrder(a,b) {
+  const rank = t => taskNeedsAttention(t) ? 0 : t.status === "done" ? 3 : t.status === "in_progress" || t.phase ? 1 : 2;
+  return rank(a) - rank(b) || String(b.updated).localeCompare(String(a.updated)) || PRANK[a.priority] - PRANK[b.priority];
+}
+function compactTasks(tasks, showProj) {
+  return `<div class="compact-tasks">${tasks.slice().sort(taskFocusOrder).map(t =>
+    `<div class="tcard" data-task="${esc(t.id)}">
+       <div class="tt"><span>${esc(t.title)}</span>${taskChatLink(t)}</div>
+       <div class="meta"><span class="st ${t.status}">${stLabel(t.status)}</span>${taskBadge(t)}
+       <span>${esc(t.id)}</span>${showProj ? pchip(t.project) : ""}</div>
+     </div>`).join("")}</div>`;
+}
 function listHTML(tasks, showProj) {
   if (!tasks.length) return `<div class="card-b"><div class="blank">No tasks yet.</div></div>`;
+  if (narrowTasks.matches) return compactTasks(tasks, showProj);
   const order = (t) => STATUS.findIndex((s) => s[0] === t.status);
   return `<div class="card-b" style="overflow-x:auto"><table class="tlist"><thead><tr><th>Task</th><th>Status</th><th>Assignee</th><th>Priority</th><th>Due</th><th>Progress</th></tr></thead><tbody>${
     tasks.slice().sort((a, b) => order(a) - order(b) || PRANK[a.priority] - PRANK[b.priority]).map((t) => {
@@ -832,11 +935,15 @@ function listHTML(tasks, showProj) {
 function boardCard(title) {
   const ts = projTasks(), showProj = !state.project;
   return `<div class="card"><div class="card-h">${ic("board")}<h2>${title}</h2><span class="sub">${ts.length} task${ts.length === 1 ? "" : "s"} · Shared across agents</span>
-    <span class="go"></span><div class="seg"><button data-m="board" class="${state.mode === "board" ? "on" : ""}">${ic("board")}<span>Board</span></button><button data-m="list" class="${state.mode === "list" ? "on" : ""}">${ic("list")}<span>List</span></button></div></div>
+    <span class="go"></span>${modeSeg()}</div>
     ${state.mode === "list" ? listHTML(ts, showProj) : boardHTML(ts, showProj)}</div>`;
 }
-const modeSeg = () => `<div class="seg"><button data-m="board" class="${state.mode === "board" ? "on" : ""}">${ic("board")}<span>Board</span></button><button data-m="list" class="${state.mode === "list" ? "on" : ""}">${ic("list")}<span>List</span></button></div>`;
+const modeSeg = () => `<div class="seg">${["Board","List"].map(label => {
+  const mode = label.toLowerCase(), selected = state.mode === mode;
+  return `<button data-m="${mode}" class="${selected ? "on" : ""}" aria-label="${label}" aria-pressed="${selected}">${ic(mode)}<span>${label}</span></button>`;
+}).join("")}</div>`;
 function groupedHTML() {
+  if (narrowTasks.matches && state.mode === "list") return `<div class="card">${listHTML(projTasks(),true)}</div>`;
   const gs = groups(state.tasks);
   return (gs.map((g) => {
     const n = g.tasks.length, done = g.tasks.filter((t) => t.status === "done").length, open = n - done;
@@ -850,7 +957,7 @@ function groupedHTML() {
   }).join("") || `<div class="blank">No projects or tasks yet. Create a project, then add tasks to it.</div>`);
 }
 function bindBoard(root) {
-  $$("[data-m]", root).forEach((b) => (b.onclick = () => { state.mode = b.dataset.m; LS.set("aihub.board", state.mode); renderView(true); }));
+  $$("[data-m]", root).forEach((b) => (b.onclick = () => { state.mode = b.dataset.m; LS.set(taskModeKey(), state.mode); renderView(true); }));
   $$("[data-add]", root).forEach((b) => (b.onclick = (e) => { e.stopPropagation(); openTaskDlg(b.dataset.add, b.dataset.addp); }));
   $$("[data-toggle]", root).forEach((h) => (h.onclick = () => {
     const k = h.dataset.toggle; collapsed.has(k) ? collapsed.delete(k) : collapsed.add(k);
@@ -877,6 +984,8 @@ function bindBoard(root) {
 /* ---------- pages ---------- */
 function bindView() {
   const v = $("#view");
+  const exchanges = $("#recent-exchanges",v);
+  if (exchanges) loadAgentExchanges(exchanges);
   if (state.route === "settings") bindTranslationSettings();
   const setup = $("#setup-page", v);
   if (setup) loadMachineSetup(setup);
@@ -886,6 +995,8 @@ function bindView() {
   if (handoffs) bindHandoffsPage(handoffs);
   const library = $(".library", v);
   if (library) bindLibrary(library);
+  const recent = $("#dashboard-products", v);
+  if (recent && state.tracking) loadRecentProducts(recent);
   const workspace = $("#workspace-page", v);
   if (workspace) bindWorkspace(workspace);
   const history = $("#history-page", v);
@@ -907,36 +1018,105 @@ const ACTIONS = {
   upload: (el) => { const inp = document.createElement("input"); inp.type = "file"; inp.multiple = true; inp.onchange = () => uploadTo(el.dataset.dir, inp.files); inp.click(); },
 };
 async function uploadTo(dir, files) {
+  if (!files.length) return;
+  const route = state.route;
   const fd = new FormData(); for (const f of files) fd.append("file", f, f.name);
+  const url = "/api/fs/upload?path=" + encodeURIComponent(dir);
+  const upload = (suffix = "") => api(url + suffix, {method:"POST", body:fd});
   try {
-    const r = await api(`/api/fs/upload?path=${encodeURIComponent(dir)}`, { method: "POST", body: fd });
+    let r;
+    try { r = await upload(); }
+    catch (error) {
+      const {conflicts,stamp} = error.upload || {};
+      if (error.status !== 409 || !conflicts?.length || !stamp) throw error;
+      if (!confirm(`Replace these files in ${dir}?\n\n${conflicts.join("\n")}\n\nOnly tracked files with version history may keep earlier copies. Cancel skips the entire upload.`)) return;
+      r = await upload("&confirm=" + encodeURIComponent(stamp));
+    }
+    if (r.failed?.length) {
+      alert(`Not saved\n${r.failed.join("\n")}\n\nSaved\n${r.saved.join("\n") || "None"}\n\nCheck for file changes, permissions or available space before retrying.`);
+      return;
+    }
     const replaced = r.replaced?.length || 0;
     toast(replaced ? `Saved ${r.saved.length} · Replaced ${replaced} in place` : `Uploaded ${r.saved.length} file(s)`);
-    renderView();
+  } catch (e) { toast(e.message, true); }
+  finally {
+    if (state.route === route) {
+      const page = $("#artifacts-page");
+      if (page?.reloadArtifacts) page.reloadArtifacts();
+      else renderView(true);
+    }
   }
-  catch (e) { toast(e.message, true); }
 }
 const secH = (t, first) => `<h3 class="muted small" style="margin:${first ? 0 : 26}px 6px 10px;text-transform:uppercase;letter-spacing:.07em">${t}</h3>`;
 
+function dashboardFocus(tasks, agents) {
+  const prompts = agents.filter(s => sessState(s) === "attention");
+  const needs = tasks.filter(taskNeedsAttention);
+  const active = tasks.filter(t => t.status !== "done" && !taskNeedsAttention(t) && (t.status === "in_progress" || t.phase));
+  const count = prompts.length + needs.length;
+  if (!count && !active.length) return "";
+  const row = (link, label, context, badge) => `<a class="wi" href="${link}">
+    <span class="txt"><span class="a"><span dir="auto">${esc(label)}</span></span>
+    <span class="b">${esc(context)}</span></span>${badge}${ic("right","arrow")}</a>`;
+  const renderTask = t => row(taskPageHash(t.id), t.title, t.id+" · "+projTitle(t.project),
+    taskBadge(t) || `<span class="st ${t.status}">${stLabel(t.status)}</span>`);
+  const rows = [
+    ...prompts.map(s => row(sessHash(s.node,s.id),runningName(s),runningTaskLabel(s) || s.node,
+      '<span class="pill attention">Needs input</span>')),
+    ...needs.sort(taskFocusOrder).map(renderTask),
+    ...active.sort(taskFocusOrder).slice(0,count ? 0 : 4).map(renderTask)
+  ];
+  return `<section class="card dashboard-focus">
+    <div class="card-h">${ic(count ? "alert" : "tasks")}<h2>${count ? "Needs attention" : "In progress"}</h2>
+      <span class="sub">${count || active.length}</span>
+      <a class="go" href="#tasks">All tasks ${ic("right")}</a></div>
+    <div class="card-b wl">${rows.join("")}</div></section>`;
+}
 function pageDashboard() {
-  const h = new Date().getHours();
-  const greet = h < 5 ? "Working late" : h < 12 ? "Good morning" : h < 18 ? "Good afternoon" : "Good evening";
-  const ag = agentsRunning().slice().sort((a, b) => (b.activity || 0) - (a.activity || 0));
-  const agentsW = ag.slice(0, 4).map((s) => `<div class="wi" data-go="${sessHash(s.node, s.id)}">${avatar(s, "lg")}<div class="txt">
+  const tasks = projTasks();
+  const open = tasks.filter(t => t.status !== "done").length;
+  const project = state.projects.find(p => p.slug === state.project);
+  const agents = project ? sessionsForProject(project) : state.project === GENERAL
+    ? agentsRunning().filter(s => runningTasks(s).some(id => tasks.some(t => t.id === id))) : agentsRunning();
+  const rank = s => sessState(s) === "attention" ? 0 : sessState(s) === "busy" ? 1 : 2;
+  const ag = agents.sort((a,b) => rank(a) - rank(b) || (b.activity || 0) - (a.activity || 0));
+  const agentsW = ag.slice(0, 4).map((s) => `<a class="wi" href="${sessHash(s.node, s.id)}">${avatar(s, "lg")}<div class="txt">
       <div class="a"><span>${esc(runningName(s))}</span><span class="pill ${sessState(s)}">${STATE_LABEL[sessState(s)]}</span></div>
-      <div class="b">${esc(s.node)} · ${s.activity ? "Last active " + ago(s.activity, " ago") : esc(agentInfo(s).sub)}</div></div>${ic("chev", "arrow")}</div>`).join("")
+      <div class="b">${esc(runningTaskLabel(s) || base(runningFolder(s)) || s.node)} · ${s.activity ? "Last active " + ago(s.activity, " ago") : esc(agentInfo(s).sub)}</div></div>${ic("chev", "arrow")}</a>`).join("")
     || `<div class="empty-w">No open agent sessions. <a href="#agents">Start one</a>.</div>`;
-  const wsW = state.stats.map((f) => `<div class="wi" data-go="files/${esc(f.name)}">${ic("folder", "fold")}<div class="txt"><div class="a"><span>${esc(f.name)}</span></div></div><span class="t">${workspaceCount(f)}</span></div>`).join("");
-  const hoW = state.handoffs.slice(0, 4).map((x) => `<div class="wi" data-preview="${esc(x.rel)}"><span class="pair">${avatar(x.from, "sm")}${ic("right", "arrow")}${avatar(x.to, "sm")}</span>
-      <div class="txt"><div class="a"><span>${esc(agentInfo(x.from).label)} → ${esc(agentInfo(x.to).label)}</span></div><div class="b">${esc(x.note || x.title || x.from_node + " → " + x.to_node)}</div></div><span class="t">${ago(x.mtime, " ago")}</span></div>`).join("")
-    || `<div class="empty-w">No saved notes yet. <a href="#handoffs">View agent exchanges</a></div>`;
-  return `<div class="page"><div class="ph"><div><h1>Dashboard</h1><p>${greet}. Your agents, tasks, handoffs and shared workspace in one place.</p></div></div>
-    <div class="dash">${boardCard("Task Board")}
-      <div class="row3w">
-        <div class="card"><div class="card-h">${ic("bolt")}<h2>Active Agents</h2><a class="icon-btn sm go" href="#agents">${ic("right")}</a></div><div class="card-b wl">${agentsW}</div></div>
-        <div class="card"><div class="card-h">${ic("folder")}<h2>Workspace</h2><a class="icon-btn sm go" href="#files">${ic("right")}</a></div><div class="card-b wl">${wsW}</div></div>
-        <div class="card"><div class="card-h">${ic("handoff")}<h2>Saved Handoff Notes</h2><a class="icon-btn sm go" href="#handoffs">${ic("right")}</a></div><div class="card-b wl">${hoW}</div></div>
-      </div></div></div>`;
+  return `<div class="page"><div class="ph"><div><h1>Dashboard</h1><p>${open} open task${open === 1 ? "" : "s"} · ${ag.length} open session${ag.length === 1 ? "" : "s"}</p></div>
+    <div class="acts"><a href="#files" class="btn ghost sm">${ic("folder")}Browse files</a></div></div>
+    <div class="dash">${dashboardFocus(tasks,ag)}
+      <div class="dash-lists">
+        <div class="card"><div class="card-h">${ic("bolt")}<h2>Active Agents</h2><a class="icon-btn sm go" href="#agents" aria-label="All agents">${ic("right")}</a></div><div class="card-b wl">${agentsW}</div></div>
+        <div class="card"><div class="card-h">${ic("cube")}<h2>Artifacts</h2><a class="icon-btn sm go" href="#artifacts" aria-label="All artifacts">${ic("right")}</a></div>
+          <div class="card-b wl" id="dashboard-products"><div class="empty-w"><a href="#artifacts">View artifacts</a></div></div></div>
+      </div>${boardCard("Task Board")}</div></div>`;
+}
+
+async function loadRecentProducts(el) {
+  try {
+    const {items} = await api("/api/tracked-artifacts", {cache:"no-store"});
+    if (!el.isConnected) return;
+    const recent = items.filter(x => !state.project || x.project === state.project || (!x.project && state.project === GENERAL)).slice(0,4);
+    el.innerHTML = recent.map(p => {
+      const icon = /\.excalidraw$/i.test(p.rel) ? "layers" : isImg(p.rel) ? "image" : "file";
+      const version = p.missing ? '<span class="pill attention">Missing</span>'
+        : `<span class="tracked-version" title="Tracked revision ${esc(p.revision)}">Rev ${esc(p.revision)}</span>`;
+      return `<button type="button" class="wi" title="${esc(p.rel)}">
+        <span class="avatar lg" aria-hidden="true">${ic(icon)}</span>
+        <span class="txt">
+          <span class="a"><span dir="auto" title="${esc(p.title)}">${esc(p.title)}</span></span>
+          <span class="b"><span>${esc(p.project ? projTitle(p.project) : "Shared")}</span>${p.missing ? "" : " · " + esc(fmtSize(p.size))}</span>
+        </span>${version}${ic("chev", "arrow")}</button>`;
+    }).join("") || '<div class="empty-w">Track a file from <a href="#artifacts">Artifacts</a> or ask an agent to track it in chat.</div>';
+    $$("button", el).forEach((b,i) => b.onclick = () => {
+      if (recent[i].missing) location.hash = "artifacts";
+      else previewFile(recent[i].rel);
+    });
+  } catch {
+    el.innerHTML = '<div class="empty-w">Unable to load tracked files. <a href="#artifacts">Open Artifacts</a></div>';
+  }
 }
 function pageTasks() {
   const sel = state.project, p = state.projects.find((x) => x.slug === sel);
@@ -1014,10 +1194,13 @@ function pageAgents() {
   }).join("") || `<div class="blank">No machines connected. <a href="#setup">Set up a machine</a></div>`;
   const sessions = ag.slice().sort((a, b) => (b.activity || 0) - (a.activity || 0)).map((s) => {
     const task = runningTaskLabel(s);
-    const detail = [s.node, s.kind === "gui" ? "Desktop app" : runningModel(s) || s.name].filter(Boolean).join(" · ");
+    const m = runningIdentity(s);
+    const detail = [m.handle && memberTerminal(m), runningModel(s), s.kind === "gui" ? "Desktop app" : s.node].filter(Boolean).join(" · ");
     return `<div class="card gc" data-go="${sessHash(s.node, s.id)}"><div class="gh">${avatar(s, "lg")}
-      <div><b>${esc(runningName(s))}</b><small title="${esc(s.name || detail)}">${esc(detail)}</small></div>
-      <span class="pill ${sessState(s)}">${STATE_LABEL[sessState(s)]}</span></div>
+      <div><b title="${esc(memberDisplay(m))}">${memberMarkup(m)}</b><small title="${esc(detail)}">${esc(detail)}</small></div>
+      <span class="pill ${sessState(s)}">${STATE_LABEL[sessState(s)]}</span>
+      ${hasTerminal(s) ? `<button type="button" class="icon-btn" data-go="${sessHash(s.node, s.id)}?tab=chat"
+        aria-label="Open chat with ${esc(runningName(s))}" title="Open chat">${ic("chat")}</button>` : ""}</div>
       ${s.isolation_id ? `<div class="foot">${ic("shield")}Isolated agent · ${esc(s.isolation_pending || 0)} pending</div>` : ""}
       ${task ? `<div class="foot">${ic("tasks")}<b class="running-line" title="${esc(task)}">${esc(task)}</b></div>` : ""}
       ${s.cwd ? `<div class="foot">${ic("folder")}<code class="running-line" title="${esc(s.cwd)}">${esc(runningFolder(s))}</code></div>` : ""}
@@ -1026,14 +1209,28 @@ function pageAgents() {
   }).join("") || `<div class="blank">No open agent sessions.</div>`;
   return `<div class="page"><div class="ph"><div><h1>Agents</h1><p>Native agents on your machines${state.desktopApps ? " — terminal agents through tmux, desktop apps through GUI2TUI" : ", running in tmux"}.</p></div>
     <div class="acts"><a class="btn ghost sm" href="#history">${ic("clock")}Past sessions</a><button class="btn primary sm" data-act="newagent">${ic("plus")}Start an agent</button></div></div>
-    ${secH("Sessions", true)}<div class="grid-cards">${sessions}</div>${secH("Agent calls")}${callsCard()}
+    ${secH("Sessions", true)}<div class="grid-cards">${sessions}</div>
+    <div id="recent-exchanges"></div>${secH("Direct calls · latest 12")}${callsCard()}
     <div class="setup-section-heading">${secH("Machines", true)}<a class="btn ghost xs" href="#setup">${ic("settings")}Machine setup</a></div>
     <div class="grid-cards">${machines}</div></div>`;
+}
+async function loadAgentExchanges(box) {
+  const data = await api("/api/task-exchanges?view=recent", {cache:"no-store"}).catch(()=>null);
+  if (!box.isConnected) return;
+  const rows = data?.items;
+  const total = Number(data?.total ?? rows?.length);
+  const label = !total ? "Task assignments" : total > 4 ? "Task assignments · latest 4 of " + total : "Task assignments · " + total;
+  const list = rows?.slice(0,4).map(x => `<a class="wi" href="${taskPageHash(x.task)}">
+    <div class="txt"><div class="a"><span>${esc(x.from)} → ${esc(x.to)}</span>
+    <span class="pill ${x.status === "delivered" ? "idle" : TP_EXCHANGE_ACTIVE.has(x.status) ? "busy" : "attention"}">${esc(TP_EXCHANGE_STATUS[x.status] || x.status)}</span></div>
+    <div class="b">${esc(x.task)} · ${esc(x.title)} · ${esc(ago(x.updated," ago"))}</div></div>${ic("chev","arrow")}</a>`).join("");
+  box.innerHTML = `<div class="setup-section-heading">${secH(label,true)}<a class="btn ghost xs" href="#handoffs">View all</a></div>
+    <div class="card"><div class="card-b wl">${list || `<div class="empty-w">${rows ? "No shared task assignments." : "Task assignments unavailable."}</div>`}</div></div>`;
 }
 function callLabel(ref) {
   if (!ref) return { label: "Unknown caller", node: "" };
   const [node, id] = ref.split("/"), s = state.sessions.find((x) => x.node === node && x.id === id);
-  return { label: s ? agentInfo(s).label : id, node, s };
+  return { label: s ? runningName(s) : id, node, s };
 }
 function callsCard() {
   const c = state.calls;
@@ -1047,7 +1244,7 @@ function callsCard() {
       <div class="txt"><div class="a"><span>${esc(a.label)} <span class="muted">${esc(a.node)}</span> → ${esc(b.label)} <span class="muted">${esc(b.node)}</span></span>${st}${x.depth > 1 ? `<span class="tag plain">depth ${x.depth}</span>` : ""}</div>
       <div class="b">${esc(x.text)}${x.reply ? ` — <b>${esc(x.reply)}</b>` : ""}</div></div><span class="t">${ago(x.started, " ago")}</span></div>`;
   }).join("");
-  return `<div class="card"><div class="card-b wl" style="padding-top:8px">${rows || `<div class="empty-w">No agent has called another yet. Agents use the <code>ask_agent</code> MCP tool; see <a href="#settings">Settings</a>.</div>`}</div></div>`;
+  return `<div class="card"><div class="card-b wl" style="padding-top:8px">${rows || '<div class="empty-w">No recent direct calls. Task assignments are shown separately.</div>'}</div></div>`;
 }
 /* ---------- history: past sessions ---------- */
 const histTitle = (h) => h.title || (h.prompt || "").replace(/^\[AIHub call[^\]]*\]\s*/, "").split("\n")[0] || h.id;
@@ -1212,7 +1409,10 @@ function pageFiles() {
 function workspaceEntries(path, files, linked) {
   const rows = files.map(file => ({...file, rel:[path, file.name].filter(Boolean).join("/")}));
   if (path === "artifacts") {
-    for (const file of linked) rows.push({...file, source:fileParent(file.rel), linked:true});
+    for (const file of linked) {
+      if (state.tracking && !file.project) continue;
+      rows.push({...file, source:fileParent(file.rel), linked:true});
+    }
   } else if (path === "tasks") {
     const byPath = new Map(rows.map(r => [r.rel, r]));
     for (const t of state.tasks) {
@@ -1285,7 +1485,7 @@ function workspaceRow(r, index, path) {
 function bindWorkspace(page) {
   const path = page.dataset.folder, search = $('input[type="search"]', page);
   const list = $(".ws-entries", page), status = $(".ws-status", page);
-  const endpoint = new Map([["memory","memories"],["artifacts","project-artifacts"],["handoffs","task-exchanges"]]).get(path);
+  const endpoint = new Map([["memory","memories"],["artifacts",state.tracking ? "tracked-artifacts" : "project-artifacts"],["handoffs","task-exchanges"]]).get(path);
   const replacing = new Set();
   let rows = [], ticket = 0;
   function draw() {
@@ -1334,7 +1534,7 @@ function bindWorkspace(page) {
         replacing.add(r.name);
         button.disabled = true;
         try {
-          if (await replaceSharedArtifact(path, r.name, file) && page.isConnected) await load();
+          if (await replaceSharedArtifact(path, r.name, file, null) && page.isConnected) await load();
         } catch (err) { toast(err.message, true); }
         finally { button.disabled = false; replacing.delete(r.name); }
       });
@@ -1865,6 +2065,7 @@ function closePanel() {
   state.panel = null;
   state.taskId = null;
   const panel = $("#panel");
+  panel._fileWatch?.();
   panel.classList.add("hidden");
   panel.classList.remove("task-panel", "task-expanded");
   $$(".tcard.on").forEach((c) => c.classList.remove("on"));
@@ -1881,6 +2082,7 @@ function setTaskPanelWidth(panel, toggle) {
 }
 function showPanel(html) {
   const panel = $("#panel");
+  panel._fileWatch?.();
   panel.innerHTML = html;
   panel.classList.toggle("task-panel", state.panel === "task");
   const toggle = $("#pn-resize", panel);
@@ -1908,9 +2110,17 @@ function openPreviewHash(hash) {
   return openWorkspaceFile(params.get("path") || "", params.get("fragment") || "");
 }
 document.addEventListener("click", e => {
-  const link = e.target.closest("a[data-workspace-link]");
+  // Only live workspace downloads. Artifact revision URLs must stay immutable.
+  const download = e.target.closest('a[download][href^="/fs/"]');
+  if (download) download.search = freshFileQuery();
+  const link = e.target.closest("a[data-workspace-link],a[data-chat-image]");
   if (!link || e.defaultPrevented || e.button || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
   e.preventDefault();
+  if (link.hasAttribute("data-chat-image")) {
+    const ref = link.getAttribute("href");
+    if (ref.startsWith("/api/chat-image?")) openWorkspaceFile(link.title, "", ref);
+    return;
+  }
   openPreviewHash(link.hash);
 });
 
@@ -2001,22 +2211,24 @@ function showArchive(dlg, archive, name) {
   display();
 }
 
-async function showDownload(dlg, rel) {
+async function showDownload(dlg, rel, read) {
   const name = base(rel), zip = /\.zip$/i.test(name), folder = fileParent(rel) || "Workspace";
   const url = fsUrl(rel);
   const body = $(".file-content", dlg), location = $(".file-location", dlg);
   dlg.classList.add("file-summary");
-  location.insertAdjacentHTML("beforebegin", zip
-    ? `<span class="zip-art" aria-hidden="true">${ic("zipFolder")}${ic("zipFront")}${ic("zipTeeth")}</span>`
-    : ic("file", "file-art"));
+  if (!$("footer", dlg)) {
+    location.insertAdjacentHTML("beforebegin", zip
+      ? `<span class="zip-art" aria-hidden="true">${ic("zipFolder")}${ic("zipFront")}${ic("zipTeeth")}</span>`
+      : ic("file", "file-art"));
+    $("a[download]", dlg).remove();
+    dlg.insertAdjacentHTML("beforeend", `<footer>${ic("folder")}<span title="${esc(folder)}">${esc(folder)}</span>
+      <a class="btn primary" href="${esc(url)}" download>${ic("download")}Download${zip ? " ZIP" : ""}</a></footer>`);
+  }
   const type = zip ? "ZIP archive" : name.split(".").pop().toUpperCase() + " file";
   $("small", location).textContent = type;
-  $("a[download]", dlg).remove();
-  dlg.insertAdjacentHTML("beforeend", `<footer>${ic("folder")}<span title="${esc(folder)}">${esc(folder)}</span>
-    <a class="btn primary" href="${esc(url)}" download>${ic("download")}Download${zip ? " ZIP" : ""}</a></footer>`);
   if (zip) {
     try {
-      const archive = await api("/api/fs/archive?path=" + encodeURIComponent(rel), {cache:"no-store"});
+      const archive = await (await read("GET", "/api/fs/archive?path=" + encodeURIComponent(rel))).json();
       if (dlg.open) showArchive(dlg, archive, name);
       return;
     } catch (error) {
@@ -2024,60 +2236,159 @@ async function showDownload(dlg, rel) {
       body.textContent = "The contents of this ZIP can’t be listed. Download it to inspect the archive.";
     }
   }
-  const response = await fetch(url, {method:"HEAD", cache:"no-store"});
-  if (!response.ok) throw Object.assign(new Error(), {status:response.status});
+  const response = await read("HEAD");
   const bytes = response.headers.get("content-length");
   if (bytes != null) $("small", location).textContent = type + " · " + fmtSize(Number(bytes));
   if (!zip) {
     body.textContent = "Download this file to open it on your device.";
     if (/^(application\/pdf|audio\/|video\/)/i.test(response.headers.get("content-type") || "")) {
-      body.innerHTML = `<a class="btn ghost sm" href="${esc(url)}" target="_blank" rel="noopener">Open file ${ic("expand")}</a>`;
+      body.innerHTML = `<a class="btn ghost sm" href="${esc(freshFileUrl(rel))}" target="_blank" rel="noopener">Open file ${ic("expand")}</a>`;
     }
   }
 }
 
-async function openWorkspaceFile(rel, fragment = "") {
+function trackFileButton(rel) {
+  if (!state.tracking || !/^(?:projects\/[^/]+|artifacts)\/.+/.test(rel) || rel.includes("/tasks/")) return "";
+  return `<button class="icon-btn sm" type="button" data-track-file title="Track in Artifacts" aria-label="Track in Artifacts">${ic("cube")}</button>`;
+}
+
+function bindTrackFile(container, rel) {
+  const button = $("[data-track-file]", container);
+  if (button) button.onclick = () => openTrackArtifact(rel);
+}
+
+const refreshFileButton = `<button class="icon-btn sm" type="button" data-file-refresh title="Reload current file" aria-label="Reload current file">${ic("refreshUsage")}</button>`;
+
+// Workspace paths refer to the current file, independently of chat events and artifact snapshots.
+function watchCurrentFile(host, body, rel, render, imageUrl = "") {
+  const controller = new AbortController(), {signal} = controller;
+  const refresh = $("[data-file-refresh]", host);
+  let version = null, retry = false, busy = false, queued = false;
+  const active = () => !signal.aborted && host.isConnected && (!host.matches("dialog") || host.open);
+  const stamp = res => res.headers.get("X-AIHub-File-Version");
+
+  async function request(method, url = imageUrl || freshFileUrl(rel)) {
+    const res = await fetch(url, {method, cache:"no-store", signal});
+    if (res.status === 401) showLogin();
+    if (!res.ok) throw Object.assign(new Error(), {status:res.status});
+    return res;
+  }
+  function available(ok) {
+    const link = $("a[download], a[data-unavailable]", host);
+    if (link) {
+      link.toggleAttribute("download", ok);
+      link.toggleAttribute("data-unavailable", !ok);
+      link.classList.toggle("hidden", !ok);
+    }
+    for (const el of $$("[data-track-file], #pv-edit, footer", host)) el.classList.toggle("hidden", !ok);
+  }
+  async function load(force = false) {
+    if (!active()) return;
+    if (!force && (document.hidden || (!version && !retry))) return;
+    if (busy) { if (force) queued = true; return; }
+    busy = true;
+    try {
+      let head;
+      if (!force) {
+        head = await request("HEAD");
+        if (!active() || (!retry && stamp(head) === version)) return;
+      }
+      refresh.disabled = true;
+      const top = body.scrollTop, left = body.scrollLeft;
+      if (!$("footer", host)) host.classList.remove("file-summary");
+      await render(async (method = "GET", url) => {
+        const res = method === "HEAD" && head ? head : await request(method, url);
+        version = stamp(res);
+        return res;
+      });
+      if (!active()) return;
+      if (!retry && (top || left)) body.scrollTo(left, top);
+      retry = false;
+      available(true);
+    } catch (error) {
+      if (!active()) return;
+      retry = error.status === 404 || !error.status || error.status >= 500;
+      version = null;
+      host._drawing?.dispose();
+      body.classList.remove("drawing");
+      $("[data-source]", host)?.classList.add("hidden");
+      if (host.matches("dialog")) host.classList.add("file-summary");
+      available(false);
+      body.textContent = error.status === 404 ? "File not found: " + rel : "Unable to open this file. Check its path and access.";
+    } finally {
+      busy = false;
+      refresh.disabled = false;
+      if (queued) { queued = false; load(true); }
+    }
+  }
+  refresh.onclick = () => load(true);
+  const check = () => load();
+  const timer = setInterval(check, 2000);
+  document.addEventListener("visibilitychange", check, {signal});
+  window.addEventListener("focus", check, {signal});
+  host._fileWatch = () => {
+    clearInterval(timer);
+    controller.abort();
+    delete host._fileWatch;
+  };
+  return load(true);
+}
+
+async function previewImage(body, rel, read, imageUrl = "") {
+  await read("HEAD");
+  const img = new Image();
+  img.alt = base(rel);
+  img.onerror = () => {
+    if (img.parentNode === body) body.textContent = "Image unavailable in this workspace.";
+  };
+  img.src = imageUrl ? imageUrl + "&read=" + ++fileReadId : freshFileUrl(rel);
+  body.replaceChildren(img);
+}
+
+const isPreviewText = rel => /\.(?:md|markdown|txt|jsonl?|py|[jt]sx?|toml|ya?ml|sh|log|csv|html?|css|rs|go|c|h|java|rb|xml|sql|ini|conf)$/i.test(rel);
+
+async function openWorkspaceFile(rel, fragment = "", imageUrl = "") {
   if (!rel || /[\\\x00-\x1f]/.test(rel) || rel.split("/").some(p => !p || p.startsWith("."))) {
     toast("Choose a file inside the shared workspace.", true);
     return;
   }
-  const url = fsUrl(rel), name = base(rel);
+  const url = imageUrl || fsUrl(rel), name = base(rel);
   const dlg = document.createElement("dialog");
   dlg.className = "file-preview";
   dlg.setAttribute("aria-label", name);
-  dlg.innerHTML = `<div class="pn-h"><div class="file-location" tabindex="-1" autofocus><b title="${esc(name)}">${esc(name)}</b><small class="muted" title="${esc(rel)}">${esc(fileParent(rel) || "Workspace")}</small></div>
+  dlg.innerHTML = `<div class="pn-h"><div class="file-location" tabindex="-1" autofocus><b title="${esc(name)}">${esc(name)}</b><small class="muted" title="${esc(rel)}">${imageUrl ? "Gemini" : esc(fileParent(rel) || "Workspace")}</small></div>
+    ${imageUrl ? "" : trackFileButton(rel)}${refreshFileButton}
     <button class="btn ghost sm hidden" type="button" data-source>Source</button>
-    <a class="icon-btn sm" target="_blank" rel="noopener" title="Open in new tab" aria-label="Open in new tab" href="${esc(filePreviewHash(rel,fragment))}">${ic("expand")}</a>
-    <a class="icon-btn sm" href="${esc(url)}" download title="Download" aria-label="Download">${ic("download")}</a>
+    <a class="icon-btn sm" target="_blank" rel="noopener" title="Open in new tab" aria-label="Open in new tab" href="${esc(imageUrl || filePreviewHash(rel,fragment))}">${ic("expand")}</a>
+    <a class="icon-btn sm" href="${esc(url)}" download="${esc(name)}" title="Download" aria-label="Download">${ic("download")}</a>
     <button class="icon-btn sm" type="button" data-close title="Close" aria-label="Close">${ic("x")}</button></div>
     <div class="file-content"><p class="muted">Opening file…</p></div>`;
   const body = $(".file-content", dlg);
   $("[data-close]", dlg).onclick = () => dlg.close();
-  dlg.onclose = () => dlg.remove();
+  dlg.onclose = () => {
+    dlg._fileWatch?.();
+    dlg._drawing?.dispose();
+    dlg.remove();
+  };
   document.body.append(dlg);
   dlg.showModal();
-  try {
-    const image = isImg(rel);
-    const text = /\.(?:md|markdown|txt|jsonl?|py|[jt]sx?|toml|ya?ml|sh|log|csv|html?|css|rs|go|c|h|java|rb|xml|sql|ini|conf)$/i.test(rel);
-    if (!image && !text) {
+  if (imageUrl) return watchCurrentFile(dlg, body, rel, read => previewImage(body, rel, read, imageUrl), imageUrl);
+  bindTrackFile(dlg, rel);
+  return watchCurrentFile(dlg, body, rel, async read => {
+    if (/\.excalidraw$/i.test(rel)) return previewDrawing(dlg, await read());
+    if (isImg(rel)) return previewImage(body, rel, read);
+    if (!isPreviewText(rel)) {
       if (!name.includes(".")) {
-        const list = await api("/api/fs?path=" + encodeURIComponent(rel));
+        const list = await api("/api/fs?path=" + encodeURIComponent(rel), {cache:"no-store"});
         body.innerHTML = list.items.map(item => `<a class="fs-row" data-workspace-link href="${esc(filePreviewHash(rel + "/" + item.name))}">${ic(item.dir ? "folder" : "file")}${esc(item.name)}</a>`).join("") || "<p>Empty folder</p>";
-        $("a[download]", dlg).remove();
+        $("a[download]", dlg)?.remove();
+        $("[data-track-file]", dlg)?.remove();
       } else {
-        await showDownload(dlg, rel);
+        await showDownload(dlg, rel, read);
       }
       return;
     }
-    if (image) {
-      const img = new Image();
-      img.alt = name;
-      img.onerror = () => { body.textContent = "Image unavailable in this workspace."; };
-      img.src = url;
-      body.replaceChildren(img);
-      return;
-    }
-    const source = String(await api(url, {cache:"no-store"}));
+    const source = await (await read()).text();
     if (!dlg.open) return;
     const raw = document.createElement("pre");
     raw.className = "raw";
@@ -2086,7 +2397,8 @@ async function openWorkspaceFile(rel, fragment = "") {
       const frame = previewHtml(source, name);
       const toggle = $("[data-source]", dlg);
       toggle.classList.remove("hidden");
-      raw.hidden = true;
+      frame.hidden = toggle.textContent === "Preview";
+      raw.hidden = !frame.hidden;
       body.replaceChildren(frame, raw);
       toggle.onclick = () => {
         frame.hidden = !frame.hidden;
@@ -2100,28 +2412,31 @@ async function openWorkspaceFile(rel, fragment = "") {
         $$("h1,h2,h3,h4", body).find(h => slug(h.textContent) === slug(fragment))?.scrollIntoView();
       }
     } else body.replaceChildren(raw);
-  } catch (error) {
-    $("a[download]", dlg)?.remove();
-    $("footer", dlg)?.remove();
-    dlg.classList.add("file-summary");
-    body.textContent = error.status === 404 ? "File not found in the workspace: " + rel : "Unable to open this file. Check its path and access.";
-  }
+  });
 }
 
 async function previewFile(rel) {
-  if (/\.(?:html?|zip)$/i.test(rel)) return openWorkspaceFile(rel);
+  if (/\.(?:html?|zip|excalidraw)$/i.test(rel)) return openWorkspaceFile(rel);
   state.panel = "file"; state.taskId = null; $$(".tcard.on").forEach((c) => c.classList.remove("on"));
   const name = base(rel), url = fsUrl(rel), editable = /\.(md|txt)$/i.test(rel);
-  let body = `<div class="muted">No preview for this file type.</div>`;
-  try {
-    if (isImg(rel)) body = `<img src="${url}" alt="">`;
-    else if (/\.md$/i.test(rel)) body = `<div class="md">${md(String(await api(url)).replace(/^---[\s\S]*?\n---\n/, ""), fileParent(rel))}</div>`;
-    else if (/\.(txt|json|jsonl|py|js|ts|toml|ya?ml|sh|log|csv|html|css|rs|go|c|h|java|rb)$/i.test(rel)) { const t = await api(url); body = `<pre class="raw">${esc(typeof t === "string" ? t : JSON.stringify(t, null, 2))}</pre>`; }
-  } catch (e) { body = `<div class="muted">${esc(e.message)}</div>`; }
   showPanel(`<div class="pn-h">${ic(isImg(rel) ? "image" : "file")}<b title="${esc(rel)}">${esc(name)}</b>
-    ${editable ? `<button class="icon-btn sm" id="pv-edit" title="Edit">${ic("edit")}</button>` : ""}<a class="icon-btn sm" href="${url}" download title="Download">${ic("download")}</a><button class="icon-btn sm" id="pn-x">${ic("x")}</button></div>
-    <div class="pv-body"><div class="muted small" style="margin-bottom:10px">${esc(rel)}</div>${body}</div>`);
+    ${trackFileButton(rel)}${refreshFileButton}${editable ? `<button class="icon-btn sm" id="pv-edit" title="Edit">${ic("edit")}</button>` : ""}<a class="icon-btn sm" href="${esc(url)}" download title="Download">${ic("download")}</a><button class="icon-btn sm" id="pn-x">${ic("x")}</button></div>
+    <div class="pv-body"><div class="muted small" style="margin-bottom:10px">${esc(rel)}</div><div data-live-content>Opening file…</div></div>`);
+  const panel = $("#panel"), body = $("[data-live-content]", panel);
+  bindTrackFile(panel, rel);
   if (editable) $("#pv-edit").onclick = () => openEditor(rel);
+  return watchCurrentFile(panel, body, rel, async read => {
+    if (isImg(rel)) return previewImage(body, rel, read);
+    if (isPreviewText(rel)) {
+      const source = await (await read()).text();
+      body.innerHTML = /\.(md|markdown)$/i.test(rel)
+        ? '<div class="md">' + md(source.replace(/^---[\s\S]*?\n---\n/, ""), fileParent(rel)) + '</div>'
+        : '<pre class="raw">' + esc(source) + '</pre>';
+    } else {
+      await read("HEAD");
+      body.textContent = "No preview for this file type.";
+    }
+  });
 }
 
 /* ---------- task detail ---------- */
@@ -2371,7 +2686,7 @@ function followupReceipt(mode, result, agent) {
   if (agent === "agy") {
     if (result.delivery === "queued")
       return mode === "steer" ? "Gemini queued this message for the next turn." : "Queued in Gemini for the next turn.";
-    if (result.delivery === "accepted") return "Gemini cleared the input. Waiting for a chat entry.";
+    if (result.delivery === "accepted") return "Gemini cleared the input. Chat entry not yet confirmed.";
     if (result.delivery === "recorded")
       return mode === "steer" ? "Recorded in Gemini. Guidance may take effect after this step." : "Message recorded in Gemini.";
   }
@@ -2483,7 +2798,7 @@ function renderTaskReferenceChips(element, refs, disabled) {
   element.classList.toggle("hidden", !refs.length);
 }
 function taskMemberOption(member, disabled = false) {
-  const label = [member.label || agentInfo(member).label, member.role, member.isolation_id && "Isolated", member.node, TASK_GROUP_STATE[member.state]].filter(Boolean).join(" · ");
+  const label = [memberDisplay(member), member.isolation_id && "Isolated", member.node, TASK_GROUP_STATE[member.state]].filter(Boolean).join(" · ");
   return `<option value="${esc(member.id)}" ${disabled ? "disabled" : ""}>${esc(label)}</option>`;
 }
 function renderTaskMemberOptions(picker, options, selected) {
@@ -2570,6 +2885,10 @@ function loadTaskGroup(id) {
   group.loading = api(taskGroupPath(id, "chats")).then((data) => {
     if (revision !== group.revision) return;
     setTaskGroupParticipants(id, group, data.participants);
+    if (state.sessionTaskId === id) {
+      group.flowData = {collaboration:data.collaboration,discussion:data.discussion};
+      state.taskTimeline?.flow?.receive(group.flowData);
+    }
     group.error = "";
   }).catch((error) => { if (revision === group.revision) group.error = error.message; }).finally(() => {
     group.loading = null;
@@ -2815,9 +3134,9 @@ function renderTaskPanel() {
         ${taskGroupMarkup()}
       </details>` : ""}
     </div>
-    <div class="pn-sec"><h4>Saved Handoff Notes</h4><div class="hist">${hist.length ? hist.map((h) => `<div class="hi" data-preview="${esc(h.rel)}" style="cursor:pointer"><span class="pair">${avatar(h.from, "sm")}${ic("right", "arrow")}${avatar(h.to, "sm")}</span>
+    ${hist.length ? `<div class="pn-sec"><h4>Handoff notes</h4><div class="hist">${hist.map((h) => `<div class="hi" data-preview="${esc(h.rel)}" style="cursor:pointer"><span class="pair">${avatar(h.from, "sm")}${ic("right", "arrow")}${avatar(h.to, "sm")}</span>
       <div class="txt"><div><b>${esc(agentInfo(h.from).label)} → ${esc(agentInfo(h.to).label)}</b></div><small>${esc(h.note || h.title || "")}</small></div><span class="t">${ago(h.mtime, " ago")}</span></div>`).join("")
-      : `<span class="muted small">No saved notes. <a href="#handoffs">View agent exchanges</a></span>`}</div></div>
+      }</div></div>` : ""}
     <div class="pn-foot">${sess && t.status === "in_progress" ? `<a class="btn soft sm" id="t-open-chat" href="${sessHash(sess.node, sess.id, t.id)}">${ic("chat")}Open task chat</a>`
       : sess && !isHumanPause(t) ? `<a class="btn soft sm" href="${sessHash(sess.node, sess.id)}">${avatar(sess, "xs")} Open ${esc(sessionName)}</a>` : ""}
       ${canReopen ? `<button type="button" class="btn ghost sm" id="t-reopen-chat" ${reopening || (t.phase && !isHumanPause(t)) ? "disabled" : ""}>${ic("restore")}${reopening ? "Reopening…" : "Reopen on Windows"}</button>` : ""}
@@ -3055,10 +3374,10 @@ const nodeChoice = (n) => ({ value: n.name, label: n.name, sub: osName(n.os), ic
 const joinPath = (n, rel) => n.workspace ? n.workspace.replace(/[\\/]+$/, "") + (n.os === "windows" ? "\\" + rel.replace(/\//g, "\\") : "/" + rel) : "";
 
 function sessionsForProject(project) {
-  const assigned = new Set(state.tasks.filter((t) => t.project === project.slug && t.assignee_session)
-    .map((t) => JSON.stringify([t.assignee_node, t.assignee_session])));
+  const tasks = new Set(state.tasks.filter(t => t.project === project.slug).map(t => t.id));
   return agentsRunning().filter((session) => {
-    if (assigned.has(JSON.stringify([session.node, session.id]))) return true;
+    const ids = runningTasks(session);
+    if (ids.length) return ids.some(id => tasks.has(id));
     const node = state.nodes.find((n) => n.name === session.node);
     if (!session.cwd || !node?.workspace) return false;
     const normalized = (path) => {
@@ -3159,6 +3478,64 @@ function fastOption(row) {
   if (!toggle) return {};
   return { fast: toggle.disabled || !toggle.dataset.override ? null : toggle.checked };
 }
+// Older Mac nodes advertised Codex only, without a mode catalogue.
+const legacyCodexPermissions = Object.entries({
+  "": ["CLI default", "Use the permissions configured in Codex."],
+  ask: ["Ask for approval", "Codex can edit the workspace. You review requests for more access."],
+  auto: ["Approve for me", "Codex can edit the workspace and reviews requests for more access."],
+  never: ["Never ask", "Codex can edit the workspace. Requests for more access are denied."],
+  full: ["Full Access", "No sandbox or command approvals."]
+}).map(([id, [label, hint]]) => ({id, label, hint, warn: id === "full"}));
+function startPermissionProfile(machine, preset) {
+  if (!machine || !preset) return;
+  let profile = machine.start_permissions?.[preset];
+  if (!machine.start_permissions && preset === "codex" && machine.name === "mac" && machine.codex_start_permissions === true) {
+    profile = {modes: legacyCodexPermissions, default: machine.codex_default_permissions};
+  }
+  if (!Array.isArray(profile?.modes)) return;
+  const modes = profile.modes.filter(m => typeof m?.id === "string" && m.id !== "default" && typeof m.label === "string");
+  const fallback = modes.find(m => m.id === (profile.default ?? ""));
+  if (fallback) return {modes, fallback};
+}
+function bindStartPermissions(row, prefix, node, preset, saved) {
+  $(".start-permissions", row)?.remove();
+  const profile = startPermissionProfile(state.nodes.find(n => n.name === node), preset);
+  if (!profile) return;
+  const setup = prefix === "ac", {modes, fallback} = profile;
+  const field = document.createElement("div");
+  const id = prefix + "-permissions" + (setup && preset !== "codex" ? "-" + encodeURIComponent(preset) : "");
+  field.className = "tp-field start-permissions";
+  field.innerHTML = `<label for="${id}">Permissions</label><select id="${id}" aria-describedby="${id}-hint"></select>
+    <small id="${id}-hint" aria-live="polite"></small>`;
+  const select = $("select", field), hint = $("small", field);
+  if (setup) select.dataset.acPermissions = preset;
+  else select.add(new Option(`Default (${fallback.label})`, "default"));
+  for (const mode of modes) select.add(new Option(mode.label, mode.id));
+  select.value = setup ? saved ?? fallback.id : "default";
+  const explain = () => {
+    const mode = modes.find(m => m.id === select.value) || fallback;
+    hint.classList.toggle("warn", mode.warn === true);
+    const scope = setup ? " Applies to new, resumed and automated sessions."
+      : select.value === "default" ? "" : " This launch only.";
+    hint.textContent = (mode.hint || "") + scope;
+  };
+  select.onchange = explain;
+  explain();
+  row.append(field);
+}
+function syncIsolatedPermissions(row, isolated) {
+  const field = $(".start-permissions", row);
+  if (!field) return;
+  field.classList.toggle("hidden", isolated);
+  $("select", field).disabled = isolated;
+  row.classList.toggle("hidden", !row.querySelector(":scope > :not(.hidden)"));
+}
+function startPermissionsOption(row, isolated = false) {
+  const select = $(".start-permissions select", row);
+  // A missing override follows this machine. An explicit empty value follows the CLI.
+  return !isolated && select && !select.disabled && select.selectedIndex >= 0 && select.value !== "default"
+    ? {permissions: select.value} : {};
+}
 function bindModelOptions(row, model, effort, opts, current, setup = false) {
   // With no initial data, refresh just the choices, keeping compatible unsaved selections.
   const chosenModel = current ? current.model : model?.value;
@@ -3209,9 +3586,10 @@ function fillSessionOptions(row, prefix, node, preset, current = {}) {
       else effort.parentElement.remove();
     }
     bindModelOptions(row, $(`#${prefix}-model`, row), $(`#${prefix}-effort`, row), opts || {}, initial);
-    row.classList.toggle("hidden", !row.childElementCount);
+    row.classList.toggle("hidden", !row.querySelector(":scope > :not(.hidden)"));
   };
   if (current) {
+    if (prefix === "new" || prefix === "am") bindStartPermissions(row, prefix, node, preset);
     const cached = nodeOptions(node, preset);
     draw(cached || (current.model && {agent: current.agent, models: [current.model], efforts: current.effort ? [current.effort] : []}), current);
   }
@@ -3227,17 +3605,22 @@ function historyPicker(root, go, task = false) {
     <button type="button" class="btn ghost sm hidden">Load more</button>
     <small class="muted resume-hint"></small>`;
   const input = $("input", root), list = $(".resume-rows", root), status = $("[role=status]", root), more = $("button", root);
-  let node, agent, project, allFolders, offset, revision = 0, delay, controller;
+  let node, agent, selectedPreset, project, allFolders, offset, revision = 0, delay, controller;
   const selection = () => $("input:checked", list)?._chat;
   const sync = () => {
     const h = selection();
     go.disabled = !h;
     go.textContent = task ? (h?.running ? "Add chat" : "Resume & add") : (h?.running ? "Open chat" : "Resume");
-    $(".resume-hint", root).textContent = h?.external
+    const hint = $(".resume-hint", root);
+    hint.textContent = h?.external
       ? (task ? "Adding this chat shares its history with this task. No message is sent." :
                 "Opens in the original folder as an AIHub session. No message is sent.")
       : (task ? "Adds the original chat to this task. No task brief or message is sent." :
-                "Keeps the original folder and settings. No message is sent.");
+                "Keeps the original folder. No message is sent.");
+    const machine = state.nodes.find(n => n.name === node);
+    const mode = h && !h.running && !h.isolation_id && startPermissionProfile(machine, selectedPreset)?.fallback;
+    if (mode) hint.textContent += " Resumes with " + mode.label + "." + (mode.warn && mode.hint ? " " + mode.hint : "");
+    hint.classList.toggle("warn", mode?.warn === true);
   };
   const error = message => { status.classList.add("err"); status.textContent = message; };
   function stop() {
@@ -3321,6 +3704,7 @@ function historyPicker(root, go, task = false) {
   return {
     start(machine, preset, slug) {
       node = machine;
+      selectedPreset = preset;
       agent = nodeOptions(node, preset)?.agent || preset;
       allFolders = state.nodes.find(n => n.name === node)?.resume_all_folders === true;
       $(".resume-head small", root).classList.toggle("hidden", !allFolders);
@@ -3352,6 +3736,7 @@ function openNew(nodeName, preset, rel, project = null) {
   const existing = $("#new-history"), picker = historyPicker(existing, go);
   const options = $("#new-opts"), presets = $("#new-preset");
   const isolation = isolationOption($("#new-isolation"), project?.slug);
+  $("#new-isolation").onchange = () => syncIsolatedPermissions(options, isolation.checked());
   let resuming = false, optionsFor = "";
   modes.innerHTML = `<button type="button" data-mode="new" class="on" aria-pressed="true">${ic("plus")}Start new</button>
     <button type="button" data-mode="resume" aria-pressed="false">${ic("clock")}Resume existing</button>`;
@@ -3369,6 +3754,7 @@ function openNew(nodeName, preset, rel, project = null) {
       go.disabled = false;
       const key = JSON.stringify([machine, p]);
       fillSessionOptions(options, "new", machine, p, restore && optionsFor === key ? null : {});
+      syncIsolatedPermissions(options, isolation.checked());
       optionsFor = key;
     }
   };
@@ -3427,7 +3813,7 @@ function openNew(nodeName, preset, rel, project = null) {
         : project ? { project: project.slug } : { cwd: $("#new-cwd").value };
       const s = await post("/api/launch", { node: $("#new-node").dataset.v, preset: $("#new-preset").dataset.v, ...destination,
         model: $("#new-model")?.value || "", effort: $("#new-effort")?.value || "", ...fastOption($("#new-opts")),
-        prompt: $("#new-prompt").value });
+        ...startPermissionsOption(options, isolation.checked()), prompt: $("#new-prompt").value });
       $("#new-prompt").value = ""; toast(`Started ${AGENTS[s.agent]?.label || s.agent} on ${s.node}`);
       await refresh(); location.hash = sessHash(s.node, s.id);
     } catch (e) { toast(e.message, true); }
@@ -3869,7 +4255,7 @@ async function openEditor(rel, isNew) {
   const dlg = $("#dlg-edit");
   let body = "# Title\n\nWhat agents should know.\n";
   if (!isNew) {
-    try { body = String(await api(fsUrl(rel))); }
+    try { body = String(await api(freshFileUrl(rel), {cache:"no-store"})); }
     catch (e) { return toast(e.message, true); }
   }
   editPath = rel;
@@ -3978,6 +4364,7 @@ function syncSessionTabs(s, retryOpenConflict = false) {
   $('#tabs [data-tab="tui"]').classList.toggle("hidden", !tui);
   $('#tabs [data-tab="chatgpt"]').classList.toggle("hidden", !chatgpt && !activeChatgpt);
   $('#tabs [data-tab="screen"]').classList.toggle("hidden", !hasTerminal(s));
+  $("#tabs").classList.toggle("hidden", hasTerminal(s) && !state.sessionTaskId);
   $("#session").classList.toggle("has-desktop-tui", tui || chatgpt || activeChatgpt);
   $("#desktop-tui").classList.toggle("hidden", !activeTui && !activeNative);
   $("#chatgpt-view").classList.toggle("hidden", !chatgptPreview);
@@ -4453,10 +4840,11 @@ $("#desktop-tui-submit").onclick = () => {
 };
 
 const terminalInput = terminalKeyboard();
-function openSession(s, taskContextChanged, terminal = false) {
+function openSession(s, taskContextChanged, initialTab = "") {
   const changed = !sameS(state.cur, s) || state.cur.native_chat !== s.native_chat
     || nativeBinding(state.cur) !== nativeBinding(s) || taskContextChanged;
   state.cur = s;
+  state.btw = mountSideQuestion("s");
   if (sessionTaskMember()) mountTaskTimeline();
   if (changed) {
     terminalInput.reset();
@@ -4482,10 +4870,11 @@ function openSession(s, taskContextChanged, terminal = false) {
     chatgptLaunchHash = null;
     reloadSessionHash = null;
     const boundChat = s.native_chat === true && nativeBinding(s);
-    const tab = terminal ? "screen" : sessionTask(s) ? "chat" : requested ? "chatgpt" : canShowSessionTab(s, saved) ? saved
-      : boundChat ? "chat" : hasChatgptView(s) ? "chatgpt" : hasDesktopTerminal(s) ? "tui" : "chat";
+    const tab = initialTab || (sessionTask(s) ? "chat" : requested ? "chatgpt" : canShowSessionTab(s, saved) ? saved
+      : boundChat ? "chat" : hasChatgptView(s) ? "chatgpt" : hasDesktopTerminal(s) ? "tui" : "chat");
     setTab(tab, false, restored && usesNativeDesktop(s, tab));
-  } else syncSessionTabs(s);
+  } else if (initialTab && initialTab !== state.tab) setTab(initialTab);
+  else syncSessionTabs(s);
   renderTerminalKeys();
   poll(changed);
   if (changed && state.tab !== "tui" && state.tab !== "screen" && !usesNativeDesktop(s) && matchMedia("(min-width: 901px)").matches) $("#input").focus();
@@ -4497,7 +4886,13 @@ function renderMeta(r) {
   renderIsolationBar($("#s-isolation"), isolated ? [isolated] : []);
   const context = sessionTask(s);
   const task = context || state.tasks.find((t) => t.assignee_session === s.id && t.assignee_node === s.node && t.status !== "done");
-  const title = context?.title || runningName(s);
+  // The open tab may predate a rename. Only display aliases for the same chat.
+  const current = state.sessions.find(item => sameS(item, s) && item.agent === s.agent
+    && (!s.transcript || item.transcript === s.transcript)
+    && (!s.conversation_id || item.conversation_id === s.conversation_id)
+    && (!s.conversation || item.conversation === s.conversation));
+  const identity = runningIdentity(current || {agent:s.agent, id:s.id});
+  const title = context?.title || memberDisplay(identity);
   $("#s-title").textContent = title;
   $("#s-title").title = title;
   $("#back").setAttribute("aria-label", context ? "Back to Task Detail" : "Back");
@@ -4506,6 +4901,8 @@ function renderMeta(r) {
   if (context && activeTaskTimeline()) {
     parts.push(`<span class="m">${ic("tasks")}${esc(context.id)}</span>`);
   } else {
+    if (context && sessionTaskMember(s)) parts.push(`<span class="m">${memberMarkup(sessionTaskMember(s))}</span>`);
+    if (identity.handle) parts.push(`<span class="m">${esc(memberTerminal(identity))}</span>`);
     if (r?.title && (!context || r.title !== title)) parts.push(`<span class="m ttl" title="${esc(r.title)}">${esc(r.title)}</span>`);
     const model = r?.session?.model || r?.model || s.model;
     if (model) parts.push(`<span class="m ttl model" title="${esc(model)}">${esc(modelLabel(model))}</span>`);
@@ -4587,6 +4984,7 @@ function chooseTaskRecipient(member, resumed = false) {
   selectSessionMember(task.id, member);
   state.cur = taskMemberSession(member);
   state.read = null;
+  state.btw?.refresh();
   state.nativeChatReady = false;
   state.nativeChatInvalid = false;
   state.nativeChatError = "";
@@ -4735,6 +5133,10 @@ async function poll(first) {
   try {
     const wantScreen = hasTerminal(s) && (first || state.tab === "screen" || state.msgs === null);
     const q = new URLSearchParams({ screen: wantScreen ? "1" : "0", screen_hash: state.screenText ? state.scrHash : "" });
+    if (wantScreen && state.tab === "screen") {
+      q.set("ansi", "1");
+      if (state.screenText && $("#screen").dataset.ansiHash) q.set("ansi_hash", $("#screen").dataset.ansiHash);
+    }
     if (view) { q.set("view", view); q.set("conversation_id", binding); }
     for (const [key, value] of scope) q.set(key, value);
     if (state.msgs) q.set("since", state.total);
@@ -4759,7 +5161,7 @@ async function poll(first) {
         r.gemini_work = mergeGeminiWork(append ? state.read?.gemini_work : [], r, append ? state.first : r.first);
       }
       if (state.msgs && r.first === state.total) state.msgs.push(...r.messages);
-      else { state.msgs = r.messages; state.first = r.first; state.hasMore = r.has_more; }
+      else { state.msgs = r.messages; state.first = r.first; state.hasMore = r.has_more; state.lastKey = ""; }
       state.total = r.total;
     }
     if (r.screen !== null && r.screen !== undefined) { state.screenText = r.screen; state.scrHash = r.screen_hash; }
@@ -4808,9 +5210,9 @@ function renderTerminalKeys() {
   const terminal = tmux && state.tab === "screen";
   const attention = tmux && state.read?.state === "attention";
   const review = attention && state.cur.agent === "agy" && !terminal;
-  const visible = tmux && !review && (terminal || state.keysOn || attention);
+  const visible = tmux && !terminal && !review && (state.keysOn || attention);
   const keys = $("#keys"), toggle = $("#btn-keys");
-  $("#terminal-focus").hidden = !terminal;
+  $("#session .dock").classList.toggle("hidden", terminal);
   keys.classList.toggle("hidden", !visible);
   const permissions = $("#codex-permissions");
   const canOpen = terminal && state.sessionTaskMemberId && state.cur.agent === "codex" &&
@@ -4998,7 +5400,9 @@ function updateGeminiWork(chat, records, member, live = false) {
   const owner = member?.id || "";
   const slots = $$("[data-work-at]", chat).filter(el => el.dataset.workOwner === owner);
   const turns = new Map((Array.isArray(records) ? records : []).map(row => [row.at, row]));
-  let active = false;
+  // A new request can have no calls yet. Never display the previous turn as live.
+  const latest = live ? Math.max(-1, ...slots.map(slot => Number(slot.dataset.workAt))) : -1;
+  let currentWork = null;
   for (const slot of slots) {
     const work = turns.get(Number(slot.dataset.workAt));
     if (!work || !Number.isSafeInteger(work.count) || !work.count) {
@@ -5013,16 +5417,17 @@ function updateGeminiWork(chat, records, member, live = false) {
       card.dataset.k = key;
       card.open = state.openTools.has(key);
     }
-    active = live && slot === slots.at(-1);
+    const active = live && work.at === latest;
+    if (active) currentWork = work;
     card.classList.toggle("gw-live", active);
-    const signature = JSON.stringify([work, member?.handle]);
+    const signature = JSON.stringify([work, member?.handle, member?.role]);
     if (card.workSnapshot === signature) continue;
     card.workSnapshot = signature;
     const steps = work.steps || [], last = work.actions?.at(-1);
     const done = steps.filter(step => step.status === "done").length;
     const current = steps.find(step => step.status === "in_progress")?.title;
     const preview = current || [last?.label, last?.detail].filter(Boolean).join(" ");
-    const title = member?.handle || "Gemini";
+    const title = member ? memberDisplay(member) : "Gemini";
     $("summary", card).innerHTML = `${ic("chev","chev")}${ic("gemini")}
       <b>${esc(title)}</b>${steps.length ? `<span>${done}/${steps.length} steps</span>` : ""}
       <span>${work.count} tool call${work.count === 1 ? "" : "s"}</span>
@@ -5041,21 +5446,37 @@ function updateGeminiWork(chat, records, member, live = false) {
     card.ontoggle = fill;
     fill();
   }
-  return active;
+  return currentWork;
 }
 
 // A transient, text-only row. Never add this to history, translations, references or Markdown.
 function liveTurn(avatar, member) {
   const owner = member ? ` data-live-member="${esc(member.id)}"` : "";
+  const label = member ? memberDisplay(member) : "Gemini";
   return `<div class="turn assistant live-turn"${owner}>${avatar}<div class="body">
-    <div class="live-heading">${member ? `<b>${esc(member.handle)}</b>` : ""}<span>Live</span></div>
+    <div class="live-heading"><b>${esc(label)}</b><span>Live</span><time hidden></time></div>
     <div class="live-activity" role="status"></div><div class="md reply-draft" aria-busy="true" hidden></div></div></div>`;
 }
-function updateLiveTurn(row, page, last, hasWork = false) {
+function updateLiveTurn(row, page, last, work) {
   const draft = typeof page.draft === "string" && !(last?.role === "assistant" && last.text === page.draft)
     ? page.draft : "";
-  row.classList.toggle("hidden", hasWork && !draft);
-  const activity = hasWork ? "" : (typeof page.activity === "string" && page.activity) || (draft ? "" : "Working…");
+  // The full card stays at the request. Show the latest action at the end too:
+  // other participants may already have moved that request off screen.
+  const action = work?.actions?.at(-1);
+  const status = action?.status === "failed" ? "Failed" : action?.status === "running" ? "Running" : "";
+  const summary = [action?.label, action?.detail].filter(Boolean).join(" ");
+  const activity = work
+    ? [`${work.count} tool call${work.count === 1 ? "" : "s"}`, summary, status].filter(Boolean).join(" · ")
+    : (typeof page.activity === "string" && page.activity) || (draft ? "" : "Working…");
+  // Age of the last recorded call, not an assumed command duration.
+  const stamp = taskTimelineTime(action?.ts ?? (!work && last?.role === "user" ? last.ts : null));
+  const time = $("time", row);
+  const age = stamp === null ? -1 : Math.floor((Date.now() - stamp) / 1000);
+  const elapsed = age < 60 ? `${age}s` : age < 3600 ? `${Math.floor(age / 60)}m ${age % 60}s`
+    : `${Math.floor(age / 3600)}h ${Math.floor(age / 60) % 60}m`;
+  const when = age < 0 ? "" : action ? `Last action ${elapsed} ago` : `Requested ${elapsed} ago`;
+  if (time.textContent !== when) time.textContent = when;
+  time.hidden = !when;
   for (const [selector, text] of [[".live-activity", activity], [".reply-draft", draft]]) {
     const el = $(selector, row);
     if (el.textContent !== text) el.textContent = text;
@@ -5069,9 +5490,18 @@ const questionDrafts = new Map();
 const pendingQuestions = new Set();
 function geminiQuestion(page, member = null, taskId = "") {
   const q = page?.question, m = member || state.cur, hash = page?.screen_hash;
-  if (!q || page.state !== "attention" || m?.agent !== "agy" || m.kind !== "tmux"
+  if (page?.state !== "attention" || m?.agent !== "agy" || m.kind !== "tmux"
       || m.isolation_id || page.saved || !/^[a-f0-9]{12}$/.test(hash)
-      || page.session?.id !== (member ? m.session : m.id) || !q.choices?.length) return "";
+      || page.session?.id !== (member ? m.session : m.id)) return "";
+  const direct = !member || (state.sessionTaskMemberId === m.id && activeTaskTimeline());
+  const terminal = direct ? '<button class="btn ghost sm" type="button" data-review-terminal>'
+    : '<a href="' + sessHash(m.node, m.session, taskId, m.id) + '&tab=screen">';
+  if (page.file_picker && !q) {
+    return `<div class="typing tp-file-picker" role="status">${taskAgentAvatar(m)}
+      <span>${member ? memberMarkup(m) : "Gemini"} · File search is open. Press Esc in Terminal to close it.</span>
+      ${terminal}${ic("terminal")}Terminal${direct ? "</button>" : "</a>"}</div>`;
+  }
+  if (!q?.choices?.length) return "";
   const url = member ? sid({node:m.node, id:m.session}) + "/keys?" + new URLSearchParams({task_id:taskId, participant:m.id})
     : taskChatUrl(m, "/keys");
   const conversation = page.session.conversation;
@@ -5082,14 +5512,11 @@ function geminiQuestion(page, member = null, taskId = "") {
     questionDrafts.set(url, draft);
     if (questionDrafts.size > 80) questionDrafts.delete(questionDrafts.keys().next().value);
   }
-  const direct = !member || (state.sessionTaskMemberId === m.id && activeTaskTimeline());
-  const terminal = direct ? '<button class="btn ghost sm" type="button" data-review-terminal>'
-    : '<a href="' + sessHash(m.node, m.session, taskId, m.id) + '&tab=screen">';
   const zh = hasHanText(q.prompt), count = q.number + "/" + q.total;
   const submit = q.number < q.total ? (zh ? "下一题" : "Next") : (zh ? "提交选择" : "Submit");
   const writeIn = q.write_in ? (zh ? "自填答案请打开终端" : "Use Terminal to write in an answer") : "";
   return `<section class="tp-approval tp-question" data-route="${esc(url)}" data-hash="${esc(hash)}">
-    <div class="tp-ask-head">${taskAgentAvatar(m)}<strong>${esc(member ? m.handle || m.label : "Gemini")}</strong>
+    <div class="tp-ask-head">${taskAgentAvatar(m)}<strong>${member ? memberMarkup(m) : "Gemini"}</strong>
       <span>${zh ? "多选" : "Select multiple"} · ${esc(count)}</span>
       ${terminal}${ic("terminal")}${zh ? "终端" : "Terminal"}${direct ? "</button>" : "</a>"}</div>
     <fieldset><legend class="tp-ask-prompt">${esc(q.prompt)}</legend>
@@ -5148,38 +5575,51 @@ function bindGeminiQuestions(chat) {
 
 function render(r) {
   state.read = r; renderMeta(r);
-  if (followupCli(state.cur) || readsNativeConversation() || taskChatParams(state.cur).has("task_id")) renderDesktopComposer();
   renderTerminalKeys();
+  if (state.tab === "screen") {
+    const screen = $("#screen");
+    const version = r.ansi_hash || "";
+    if (screen.dataset.ansiHash !== version || screen.textContent !== state.screenText) {
+      const follow = nearBottom(screen) || !screen.textContent;
+      renderTerminalScreen(screen, state.screenText, r.screen_ansi);
+      screen.dataset.ansiHash = version;
+      if (follow) screen.scrollTop = screen.scrollHeight;
+    }
+    return;
+  }
+  if (followupCli(state.cur) || readsNativeConversation() || taskChatParams(state.cur).has("task_id")) renderDesktopComposer();
   const msgs = state.msgs;
   const mode = viewedChatTranslation();
   if (mode) updateLatestReplyTranslation(mode, msgs, r.state);
   renderChatTranslationControls(mode);
   const live = hasTerminal(state.cur) && state.cur.agent === "agy" && !state.cur.isolation_id && r.state === "busy";
-  const key = JSON.stringify([state.first, state.total, live ? "" : state.scrHash, r.state, Boolean(msgs), live, r.question && r.screen_hash]);
+  const key = JSON.stringify([state.first, state.total, live ? "" : state.scrHash, r.state, Boolean(msgs), live, (r.question || r.file_picker) && r.screen_hash]);
   const redraw = key !== state.lastKey;
-  const chat = $("#chat"), scr = $("#screen");
-  if (!redraw && !live && !r.gemini_work && scr.textContent === state.screenText) return;
+  const chat = $("#chat");
+  if (!redraw && !live && !r.gemini_work) return;
   const restore = preserveChat(chat, [[state.cur.id, {...r, messages:msgs, first:state.first}]], !!state.loadingEarlier);
-  const stickS = nearBottom(scr) || !scr.textContent;
   if (redraw) {
-    state.lastKey = key;
     chat.innerHTML = msgs || live ? (state.hasMore ? `<div class="earlier"><button class="btn ghost xs" id="earlier">Load earlier messages</button></div>` : "")
       + renderMessages(msgs || [], r.state, null, readsNativeConversation(), mode, state.first, live, () => chatFileDir(r.session || state.cur, sessionTask(), state.cur?.node)) : emptyChat(true);
     bindGeminiQuestions(chat);
     if (msgs) bindMessageTranslations(chat, msgs, mode, state.first, refreshChatTranslationDisplay);
+    state.lastKey = key;
   }
-  const hasWork = state.cur.agent === "agy" && !state.cur.isolation_id && updateGeminiWork(chat, r.gemini_work, null, live);
-  if (live) updateLiveTurn($(".live-turn", chat), r, msgs?.at(-1), hasWork);
-  if (scr.textContent !== state.screenText) scr.textContent = state.screenText;
+  const work = state.cur.agent === "agy" && !state.cur.isolation_id && updateGeminiWork(chat, r.gemini_work, null, live);
+  if (live) updateLiveTurn($(".live-turn", chat), r, msgs?.at(-1), work);
   restore();
-  if (stickS) scr.scrollTop = scr.scrollHeight;
 }
 function renderTaskTimeline(timeline, snapshot) {
   if (activeTaskTimeline() !== timeline) return;
+  if (!timeline.flow) {
+    timeline.flow = mountConversationFlow(sessionTask(),timeline);
+    timeline.flow.receive(taskGroupRecord(timeline.taskId).flowData || {});
+  }
+  timeline.flow.update(snapshot);
   const selected = snapshot.sources.find((source) => source.participant.id === state.sessionTaskMemberId);
   state.taskChatReady = Boolean(selected?.loaded && !selected.error && !TASK_TIMELINE_UNAVAILABLE.has(selected.state));
   state.taskChatError = selected?.error || "";
-  state.read = selected ? {state: selected.state} : null;
+  state.read = selected ? {state: selected.state, file_picker:selected.file_picker} : null;
   if (readsNativeConversation() && state.taskChatReady) {
     const observed = nativeBinding(selected.session), prior = nativeBinding(state.cur);
     const listed = state.sessions.find((session) => taskMemberMatches(selected.participant, session));
@@ -5195,11 +5635,16 @@ function renderTaskTimeline(timeline, snapshot) {
   if (mode) updateTaskReplyTranslation(mode, snapshot);
   renderChatTranslationControls(mode);
   const renderKey = JSON.stringify([snapshot.revision, timeline.loadingEarlier, mode?.revision]);
+  const isLive = source => source.loaded && !source.error && source.state === "busy"
+    && source.participant.agent === "agy" && !source.participant.isolation_id;
   const refreshWork = () => {
+    const rows = $$(".live-turn", chat);
     for (const source of snapshot.sources) {
       const m = source.participant;
-      if (m.agent === "agy" && !m.isolation_id)
-        updateGeminiWork($("#chat"), source.gemini_work, m, !source.error && source.state === "busy");
+      if (m.agent !== "agy" || m.isolation_id) continue;
+      const work = updateGeminiWork(chat, source.gemini_work, m, isLive(source));
+      const row = rows.find(el => el.dataset.liveMember === m.id);
+      if (row && isLive(source)) updateLiveTurn(row, source, source.messages.at(-1), work);
     }
   };
   const chat = $("#chat");
@@ -5209,18 +5654,18 @@ function renderTaskTimeline(timeline, snapshot) {
     restore();
     return;
   }
-  timeline.renderKey = renderKey;
   const earlier = snapshot.hasMore ? `<div class="earlier"><button class="btn ghost xs" id="earlier" ${timeline.loadingEarlier ? "disabled" : ""}>${timeline.loadingEarlier ? "Loading…" : "Load earlier messages"}</button></div>` : "";
-  const unavailable = snapshot.unavailable.length ? `<p class="small muted task-timeline-status" role="status">History unavailable for ${esc(snapshot.unavailable.map((member) => member.label).join(", "))}.</p>` : "";
+  const unavailable = snapshot.unavailable.length ? `<p class="small muted task-timeline-status" role="status">History unavailable for ${esc(snapshot.unavailable.map(memberDisplay).join(", "))}.</p>` : "";
   const messages = snapshot.messages.length ? renderMessages(snapshot.messages, null, null, false, mode, 0, false,
     member => chatFileDir(snapshot.sources.find(s => s.participant.id === member.id)?.session || taskMemberSession(member), sessionTask(), member.node))
     : `<p class="small muted task-timeline-status">${snapshot.loading ? "Loading task chat…" : "No messages yet."}</p>`;
   const working = snapshot.sources.filter((source) => !source.error && ["busy", "attention"].includes(source.state)).map(source => {
     const {participant, state: status} = source;
+    if (isLive(source)) return liveTurn(taskAgentAvatar(participant), participant);
     return geminiQuestion(source, participant, timeline.taskId) ||
-      `<div class="typing">${taskAgentAvatar(participant)}<span>${esc(participant.label)} · ${status === "busy" ? "Working…" : "Waiting for input"}</span></div>`;
+      `<div class="typing">${taskAgentAvatar(participant)}<span>${memberMarkup(participant)} · ${status === "busy" ? "Working…" : "Waiting for input"}</span></div>`;
   }).join("");
-  chat.innerHTML = earlier + unavailable + messages + working;
+  paintTaskRows(chat, earlier + unavailable + messages + working);
   bindGeminiQuestions(chat);
   refreshWork();
   bindMessageTranslations(chat, snapshot.messages, mode, 0, refreshChatTranslationDisplay);
@@ -5232,6 +5677,84 @@ function renderTaskTimeline(timeline, snapshot) {
         && message.role === previous.role && message.text === previous.text)?.taskKey;
   });
   timeline.renderedMessages = snapshot.messages;
+  timeline.renderKey = renderKey;
+}
+
+// Keep the disclosure and its scrollable list mounted during concurrent polls.
+// The transcript still has one record per call, including its original index.
+function paintTaskRows(chat, html) {
+  if (!html.includes("<markdown-diagram") && !$(":scope > details[data-call-group], .md-picture, .md-mermaid",chat)) {
+    chat.innerHTML = html;
+    return;
+  }
+  const mounted = new Map($$(":scope > [data-task-message]",chat).map(el => [el.dataset.taskMessage,el]));
+  const template = document.createElement("template");
+  template.innerHTML = html;
+  const retained = new Set();
+  const incoming = Array.from(template.content.childNodes, row => {
+    const prior = mounted.get(row.dataset?.taskMessage);
+    // Rendered diagrams have a different DOM from the source template.
+    // Preserve the user's source/diagram choice when another agent updates.
+    if (row.nodeType === 1 && row.matches(".turn") && row.querySelector("markdown-diagram")) {
+      row._diagramMarkup = row.outerHTML;
+      if (prior?._diagramMarkup === row._diagramMarkup) {
+        retained.add(prior);
+        return prior;
+      }
+    }
+    if (!prior) return row;
+    if (row.matches(".turn") && row.isEqualNode(prior)) {
+      retained.add(prior);
+      return prior;
+    }
+    if (!row.hasAttribute("data-call-group") || prior.dataset.k !== row.dataset.k) return row;
+    retained.add(prior);
+    for (const sel of [".tool-owner", ".tool-count", ".last"]) {
+      const old = $(sel,prior), next = $(sel,row);
+      if (old.textContent !== next.textContent) old.textContent = next.textContent;
+      if (old.hidden !== next.hidden) old.hidden = next.hidden;
+    }
+    const list = $("ol",prior), next = $("ol",row);
+    const items = Array.from(next.children);
+    items.forEach((item,index) => {
+      const existing = list.children[index];
+      if (!existing) list.append(item);
+      else if (existing.textContent !== item.textContent) existing.textContent = item.textContent;
+    });
+    while (list.children.length > items.length) list.lastElementChild.remove();
+    return prior;
+  });
+  // Leave matched rows in place, even if the surrounding text or live cards change.
+  for (const child of Array.from(chat.childNodes)) if (!retained.has(child)) child.remove();
+  let cursor = chat.firstChild;
+  for (const row of incoming) {
+    if (row === cursor) cursor = cursor.nextSibling;
+    else chat.insertBefore(row,cursor);
+  }
+}
+
+function toolRows(messages, start, end, first, several) {
+  // A text message ends the block for everyone. Within a block the order is
+  // set by each participant's first call, independent of model or display name.
+  const groups = new Map();
+  for (let i = start; i < end; ++i) {
+    const msg = messages[i], id = msg.taskParticipant?.id;
+    if (!groups.has(id)) groups.set(id, []);
+    groups.get(id).push(msg);
+  }
+  return Array.from(groups.values(), calls => {
+    const m = calls[0], member = m.taskParticipant;
+    const key = member ? "tools:" + member.session + ":" + m.taskKey : (m.ts || "") + m.text.slice(0,40);
+    const attrs = member ? `data-participant="${esc(member.id)}" data-task-message="${esc(m.taskKey)}"`
+      : `data-chat-index="${first + start}"`;
+    const owner = several && member ? memberDisplay(member) + " ·" : "";
+    const count = calls.length + " tool call" + (calls.length === 1 ? "" : "s");
+    return `<details class="tools" data-call-group ${attrs} data-k="${esc(key)}" ${state.openTools.has(key) ? "open" : ""}>
+      <summary>${ic("chev","chev")}${ic("tool")}
+        <span class="tool-owner"${owner ? "" : " hidden"}>${esc(owner)}</span>
+        <span class="tool-count">${count}</span><span class="last">${esc(calls.at(-1).text.split("\n")[0])}</span>
+      </summary><ol>${calls.map(call => `<li>${esc(call.text)}</li>`).join("")}</ol></details>`;
+  }).join("");
 }
 function emptyChat(noTranscript) {
   const a = agentInfo(state.cur);
@@ -5248,9 +5771,9 @@ function renderMessages(msgs, st, who, native = false, translation = null, first
   for (let i = 0; i < msgs.length; i++) {
     const m = msgs[i], member = m.taskParticipant;
     const attrs = member ? ` data-participant="${esc(member.id)}" data-task-message="${esc(m.taskKey)}"` : ` data-chat-index="${first + i}"`;
-    const showName = member && (several || member.role) && member.id !== lastSpeaker;
-    const name = showName ? `<div class="msg-agent-name" title="${esc(member.node)}">${esc(member.label)}${member.role ? ` <small class="muted">${esc(member.role)}</small>` : ""}</div>` : "";
-    const prefix = several && member ? `<span>${esc(member.label)} ·</span>` : "";
+    const showName = member && member.id !== lastSpeaker;
+    const name = showName ? `<div class="msg-agent-name" title="${esc([memberDisplay(member),memberTerminal(member),member.node].filter(Boolean).join(" · "))}">${memberMarkup(member)}</div>` : "";
+    const prefix = several && member ? `<span>${esc(memberDisplay(member))} ·</span>` : "";
     const sameSource = (other) => other?.taskParticipant?.id === member?.id;
     if (member && m.role === "user" && m.relayLabel) {
       // A reply also appears in the answering agent's transcript. Keep its forwarded copy compact.
@@ -5260,6 +5783,10 @@ function renderMessages(msgs, st, who, native = false, translation = null, first
       out.push(`<details class="tp-exchange"${attrs} data-k="${esc(k)}" ${state.openTools.has(k) ? "open" : ""}>
         <summary>${ic("handoff")}<b>${esc(m.relayLabel)}</b><span>${esc(preview)}</span>${ic("chev")}</summary>
         <div class="md">${md(m.text, directory(member))}</div></details>`);
+      // One native turn can contain both the forwarded answer and a user addition.
+      // Keep a single timeline anchor and progress slot for that turn.
+      if (m.relay_guidance) out.push(`<div class="turn user" data-participant="${esc(member.id)}"><div class="bubble">
+        <div class="msg-recipient">To ${esc(memberDisplay(member))}</div><div class="md">${md(m.relay_guidance, directory(member))}</div></div></div>`);
     } else if ((native || member?.kind === "gui") && m.role === "assistant" && m.phase === "commentary") {
       const progress = [m];
       while (msgs[i + 1]?.role === "assistant" && msgs[i + 1].phase === "commentary" && sameSource(msgs[i + 1])) progress.push(msgs[++i]);
@@ -5269,12 +5796,9 @@ function renderMessages(msgs, st, who, native = false, translation = null, first
         <span>Progress</span><span class="last">${esc(progress.at(-1).text.split("\n")[0])}</span></summary>
         <div class="progress-notes">${progress.map((note) => `<div class="md">${md(note.text, directory(member))}</div>`).join("")}</div></details>`);
     } else if (m.role === "tool") {
-      const grp = [m]; while (msgs[i + 1]?.role === "tool" && sameSource(msgs[i + 1])) grp.push(msgs[++i]);
-      const k = m.taskKey || (m.ts || "") + m.text.slice(0, 40);
-      out.push(`<details class="tools"${attrs} data-k="${esc(k)}" ${state.openTools.has(k) ? "open" : ""}><summary>${ic("chev", "chev")}${ic("tool")}
-        ${prefix}
-        <span>${grp.length} tool call${grp.length > 1 ? "s" : ""}</span><span class="last">${esc(grp.at(-1).text.split("\n")[0])}</span></summary>
-        <ol>${grp.map((g) => `<li>${esc(g.text)}</li>`).join("")}</ol></details>`);
+      const start = i;
+      while (msgs[i+1]?.role === "tool") ++i;
+      out.push(toolRows(msgs, start, i+1, first, several));
     } else {
       const target = translation && messageTranslationTarget(m);
       const entry = target && translation.replies.get(replyTranslationKey(m, first + i));
@@ -5283,10 +5807,10 @@ function renderMessages(msgs, st, who, native = false, translation = null, first
         : entry?.text ? "Show translation" : entry?.failed ? "Retry translation" : "Translate";
       const action = target ? `<button type="button" class="btn ghost xs message-translation" data-message-translation="${i}"${entry?.pending ? " disabled" : ""}>${label}</button>` : "";
       const original = m.role === "user" ? m.text.replace(/\n*\[AIHub memory\][^\n]*/g, "") : m.text;
-      const content = md(translated ? entry.text : original, directory(member));
+      const content = md(translated ? entry.text : original, directory(member), m.role === "assistant" ? m.chat_images : null);
       const body = `<div class="md">${content}</div>${action}`;
       if (m.role === "user") out.push(`<div class="turn user"${attrs}><div class="bubble">
-        ${several && showName ? `<div class="msg-recipient">To ${esc(member.label)}</div>` : ""}${body}</div></div>`);
+        ${several && showName ? `<div class="msg-recipient">To ${esc(memberDisplay(member))}</div>` : ""}${body}</div></div>`);
       else if (member) out.push(`<div class="turn assistant"${attrs}>${taskAgentAvatar(member)}<div class="body">${name}${body}</div></div>`);
       else out.push(`<div class="turn assistant"${attrs}>${av}<div class="body md">${content}${action}</div></div>`);
       lastSpeaker = m.role === "user" ? null : member?.id;
@@ -5342,7 +5866,10 @@ async function loadEarlier() {
 }
 $("#chat").addEventListener("click", (e) => {
   if (e.target.id === "earlier") loadEarlier();
-  if (e.target.closest("[data-review-terminal]")) setTab("screen");
+  if (e.target.closest("[data-review-terminal]")) {
+    if (state.sessionTaskId) setTab("screen");
+    else location.hash = sessHash(state.cur.node, state.cur.id);
+  }
 });
 $("#chat").addEventListener("scroll", () => { if ($("#chat").scrollTop < 60) loadEarlier(); });
 $("#chat").addEventListener("toggle", (e) => { const d = e.target; if (!d.matches?.("details.tools")) return; d.open ? state.openTools.add(d.dataset.k) : state.openTools.delete(d.dataset.k); }, true);
@@ -5356,7 +5883,14 @@ function setTab(t, remember = false, retryOpenConflict = false) {
     try { sessionStorage.setItem(sessionTabKey(state.cur), t); } catch {}
   }
   const was = state.tab; state.tab = t;
-  if (was === "screen" && t !== "screen") terminalInput.reset();
+  if (t !== "chat" && state.taskTimeline?.flow) {
+    state.taskTimeline.flow.dispose();
+    state.taskTimeline.flow = null;
+  }
+  if (was === "screen" && t !== "screen") {
+    terminalInput.reset();
+    state.lastKey = "";
+  }
   if (was !== t) resetChatReader($("#chat"));
   if (was !== t) ++translationTabRevision;
   if (was !== t && desktopTuiView) cancelDesktopSubmission(desktopTuiView);
@@ -5416,11 +5950,7 @@ $("#codex-permissions").onclick = async (e) => {
 };
 $("#keys").onclick = async (e) => {
   const key = e.target.closest("[data-k]")?.dataset.k;
-  if (!key || !state.cur || taskChatChanged()) return;
-  if (state.tab === "screen") {
-    terminalInput.focus();
-    return terminalInput.key(key);
-  }
+  if (!key || !state.cur || state.tab === "screen" || taskChatChanged()) return;
   try { await post(taskChatUrl(state.cur, "/keys"), { keys: [key] }); setTimeout(poll, 300); }
   catch (error) { toast(error.message, true); }
 };
@@ -5610,7 +6140,7 @@ function renderDesktopComposer() {
   reopenDesktopInput.disabled = Boolean(reopening || composerSending || composerTranslating || nativeChatWaiting());
   reopenDesktopInput.textContent = reopening ? "Reopening…" : "Reopen on Windows";
   sendButton.title = mode === "queue" ? "Queue for the next turn" : mode === "steer" ? "Steer the current turn"
-    : scope ? `Send to ${scope.member.label}` : desktop ? "Send to the desktop chat" : nativeBlocked ? "The agent cannot receive a new message yet" : "Send";
+    : scope ? `Send to ${memberDisplay(scope.member)}` : desktop ? "Send to the desktop chat" : nativeBlocked ? "The agent cannot receive a new message yet" : "Send";
   sendButton.setAttribute("aria-label", sendButton.title);
   const writingDraft = view && desktopTuiOperation?.kind === "draft"
     && sameS(desktopTuiOperation.session, view.session);
@@ -5627,7 +6157,8 @@ function renderDesktopComposer() {
   sessionImageNotice.classList.toggle("hidden", !(mode && sessionIsolation() && sessionImagesOnly()));
   $("#chips").classList.toggle("hidden", !canAttachFiles() && !attachmentsBlocked);
   $("#session").classList.toggle("native-chat-waiting", nativeBlocked || Boolean(taskBlocked || cliBlocked));
-  let nativeHint = !cliBlocked ? sendHint : state.read?.state === "attention" ? "Review the prompt in Terminal."
+  let nativeHint = !cliBlocked ? sendHint : state.read?.file_picker ? "File search is open in Terminal."
+    : state.read?.state === "attention" ? "Review the prompt in Terminal."
     : state.read?.state === "busy" || scope?.member.state === "busy" ? "Wait for the current turn to finish." : "Checking the terminal…";
   if (native) {
     if (state.nativeChatError) nativeHint = state.nativeChatError;
@@ -5649,6 +6180,13 @@ function renderDesktopComposer() {
       : view.edit ? "Draft changes will sync to the desktop"
       : waitingForSend ? "Draft synced · Waiting for desktop Send" : "Desktop draft · " + sendHint);
   if ($("#c-hint").textContent !== hint) $("#c-hint").textContent = hint;
+  if (hasTerminal(state.cur) && sideCommand(input.value)) {
+    sendButton.disabled = Boolean(composerSending || composerTranslating || picking);
+    sendButton.title = "Ask a side question";
+    sendButton.setAttribute("aria-label", sendButton.title);
+    $("#c-hint").textContent = "Side question";
+  }
+  state.btw?.refresh();
   renderSessionTaskAgents();
   renderChatTranslationControls();
 }
@@ -5716,7 +6254,7 @@ input.oninput = (event) => {
   if (scope?.draft.error && !scope.draft.held) {
     Object.assign(scope.draft, {notice: "", error: false});
     renderDesktopComposer();
-  } else if (chosenFollowup(sessionFollowup)) renderDesktopComposer();
+  } else if (hasTerminal(state.cur) || chosenFollowup(sessionFollowup)) renderDesktopComposer();
   if (!event.isComposing && !desktopComposition) editMappedDesktopDraft(mappedDesktopView());
 };
 input.addEventListener("compositionstart", () => {
@@ -5971,7 +6509,7 @@ $("#attach-list").onclick = (event) => {
   attachmentDialog.close();
 };
 function sessionTransfer(data, paste = false) {
-  if (!data?.files?.length) return;
+  if (state.tab === "screen" || !data?.files?.length) return;
   const choice = sessionAttachmentChoice(paste);
   if (choice?.session) selectAttachments(choice, data);
   else if (choice) choice.add([...data.files]);
@@ -5981,15 +6519,29 @@ input.onpaste = e => {
   if (e.clipboardData?.files?.length) { e.preventDefault(); sessionTransfer(e.clipboardData, true); }
 };
 const comp = $("#composer");
-$("#session").ondragover = (e) => { e.preventDefault(); if (canAttachFiles()) comp.classList.add("drop"); };
+$("#session").ondragover = (e) => { e.preventDefault(); if (state.tab !== "screen" && canAttachFiles()) comp.classList.add("drop"); };
 $("#session").ondragleave = (e) => { if (!e.relatedTarget || !$("#session").contains(e.relatedTarget)) comp.classList.remove("drop"); };
 $("#session").ondrop = (e) => { e.preventDefault(); comp.classList.remove("drop"); sessionTransfer(e.dataTransfer); };
 comp.onsubmit = async (e) => {
   e.preventDefault();
+  if (state.tab === "screen") return;
   const view = mappedDesktopView();
   if (view) return submitMappedDesktopDraft(view);
   if (usesDesktopComposer() || composerSending || composerTranslating || !state.cur || $("#send").disabled) return;
   const session = state.cur, native = readsNativeConversation(), key = draftKey(session);
+  const shortcut = hasTerminal(session) && sideCommand(input.value);
+  if (shortcut) {
+    if (state.files.length || sessionTaskDraft()?.draft.refs.length)
+      return toast("Remove attachments and references to ask a side question.", true);
+    const revision = composerDraftRevision;
+    if (await state.btw.shortcut(shortcut.question) && revision === composerDraftRevision && messageDraftKey === key) {
+      writeMessageDraft(key, "");
+      input.value = "";
+      grow();
+      renderDesktopComposer();
+    }
+    return;
+  }
   if (taskChatChanged() || state.taskChatError) return;
   const binding = native ? nativeBinding(session) : "", holdKey = native ? nativeHoldKey(session) : "";
   if (native && (!binding || !state.nativeChatReady || nativeChatWaiting() || nativeSendHeld(holdKey))) return;
@@ -6114,7 +6666,9 @@ async function start() {
   hydrateIcons();
   // What this hub offers (hub.toml): a plain install has no Network page or join-site links.
   state.hub = await api("/api/hub").catch(() => ({ network: true, desktop_apps: false }));
+  state.tracking = !!state.hub.tracked_artifacts;
   $$('#nav a[data-r="network"]').forEach((a) => a.classList.toggle("hidden", !state.hub.network));
+  $$('#nav a[data-r="usage"]').forEach((a) => a.classList.toggle("hidden", !state.hub.token_usage));
   await Promise.all([loadTranslationSettings(), refresh().catch((e) => toast(e.message, true))]);
   route();
   watchChanges();

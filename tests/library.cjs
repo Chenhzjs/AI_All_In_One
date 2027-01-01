@@ -12,16 +12,17 @@ async function run(browser, mobile) {
     viewport:mobile ? {width:390,height:844} : {width:1340,height:850}});
   const page = await context.newPage();
   page.setDefaultTimeout(5500);
-  let reviews = 0, replacements = 0;
+  let reviews = 0, replacements = 0, batches = 0;
   const now = Math.floor(Date.now()/1000), writes = [], errors = [];
   const task = {id:'T-0001', title:'Draft layout', project:'demo', status:'in_progress', tags:[], activity:[], checklist:[],
     summary:'Review <sample> text before sharing.', summary_at:now};
   const file = {name:'设计 brief.md', project:'demo', task:task.id, rel:'projects/demo/docs/设计 brief.md', size:125, mtime:now};
   const notes = new Map([['T-0001.md', '# Decisions\n\nKeep the existing note.']]);
   const data = {
-    '/api/hub':{network:false,desktop_apps:false}, '/api/sessions':[], '/api/nodes':[],
+    '/api/hub':{network:false,desktop_apps:false,tracked_artifacts:true}, '/api/sessions':[], '/api/nodes':[],
     '/api/memories':{items:[]}, '/api/tasks':[task, {...task, id:'T-0002', summary:'Excluded text', context_sharing:'off'}],
     '/api/projects':[{slug:'demo',title:'Demo',tasks:2,open:2,by_status:{in_progress:2}}],
+    '/api/tracked-artifacts':{items:[],limit_bytes:268435456},
     '/api/project-artifacts':{status:'ready',total:5,items:[file,{...file,name:'Other.pdf',rel:'projects/other/Other.pdf',project:'other',task:''}]},
     '/api/settings/translation':{enabled:false}, '/api/handoffs':[], '/api/stats':[], '/api/history':[],
     '/api/calls':{active:[],recent:[]}, '/api/shares':{spaces:[],nodes:[]}
@@ -33,6 +34,13 @@ async function run(browser, mobile) {
     if (url.origin !== origin) { errors.push(key); return route.abort(); }
     if (req.method()==='POST' && key==='/api/fs/upload') {
       assert.equal(url.searchParams.get('path'),'artifacts');
+      if (!url.searchParams.has('replace')) {
+        if (!url.searchParams.has('confirm')) return route.fulfill({status:409,json:{
+          error:'Confirm replacement',upload:{conflicts:['Shared.txt'],stamp:'version-a'}}});
+        assert.equal(url.searchParams.get('confirm'),'version-a');
+        batches++;
+        return route.fulfill({status:207,json:{saved:['Shared.txt'],replaced:['Shared.txt'],failed:['Other.txt']}});
+      }
       assert.equal(url.searchParams.get('replace'),'Shared.txt');
       assert.match(req.headers()['content-type'],/multipart\/form-data/);
       assert.match(req.postDataBuffer().toString(),/filename="Updated.txt"/);
@@ -66,7 +74,7 @@ async function run(browser, mobile) {
       return;
     }
     if (key==='/api/fs') return json({items:url.searchParams.get('path')==='memory'
-      ? [...notes.keys()].map(name=>({name,mtime:now,size:48})) : [{name:'Shared.txt',size:replacements ? 3 : 12,mtime:now}]});
+      ? [...notes.keys()].map(name=>({name,mtime:now,size:48})) : [{name:'Shared.txt',size:batches ? 7 : replacements ? 3 : 12,mtime:now}]});
     if (Object.hasOwn(data,key)) return json(data[key]);
     errors.push(key);
     return route.fulfill({status:404});
@@ -154,6 +162,22 @@ async function run(browser, mobile) {
       assert.equal(replacements,Number(accept));
     }
     assert.equal(await shared.locator('a[download]').getAttribute('href'),'/fs/artifacts/Shared.txt');
+    for (const accept of [false,true]) {
+      const prompts=[];
+      const handle=async d => {
+        prompts.push(d.message());
+        await (accept ? d.accept() : d.dismiss());
+      };
+      page.on('dialog',handle);
+      await page.evaluate(()=>uploadTo('artifacts',[new File(['updated'],'Shared.txt'),new File(['new'],'Other.txt')]));
+      page.off('dialog',handle);
+      assert.match(prompts[0],/Shared\.txt/);
+      assert.equal(batches,Number(accept));
+      if (accept) {
+        assert.match(prompts[1],/Not saved\nOther\.txt.*Saved\nShared\.txt/s);
+        await shared.getByText('7 B',{exact:false}).waitFor();
+      }
+    }
     await search.fill('does not exist');
     await view.getByText('No matching files.').waitFor();
     await search.fill('设计');

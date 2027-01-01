@@ -76,6 +76,37 @@ class DiscussionTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.headers["Cache-Control"], "no-store")
         return json.loads(response.body)
 
+    async def test_roster_skips_only_unchanged_visible_discussion(self):
+        path = f"/api/tasks/{self.tid}/chats"
+        d = await self.start()
+        self.assertEqual((await self.get(path))["discussion"]["current"], d)
+        versioned = path + f'?discussion_since={d["id"]}.{d["updated"]}.1'
+        data = await self.get(versioned)
+        self.assertEqual(data["discussion"], {"unchanged": True})
+        self.assertTrue(data["participants"])
+        current = await self.control("message", text="New follow-up")
+        self.assertEqual((await self.get(versioned))["discussion"]["current"], current)
+        self.hub.tasks.update(self.tid, {"context_sharing": "off"})
+        self.assertEqual((await self.get(versioned))["discussion"], {"enabled": False, "current": None})
+
+    async def test_live_roles_refresh_without_changing_addresses_or_archives(self):
+        path = f"/api/tasks/{self.tid}/discussion"
+        original = await self.start()
+        saved = self.discussions.path.read_bytes()
+        self.hub.tasks.update(self.tid, {}, task_chat_roles={self.ids[0]: "reviewer", self.ids[2]: "other"})
+        view = await self.get(path + f'?since={original["id"]}.{original["updated"]}.1')
+        current = view["current"]
+        self.assertEqual(current["members"], [dict(original["members"][0], role="reviewer"), original["members"][1]])
+        self.assertEqual(self.discussions.path.read_bytes(), saved)
+        version = f'?since={current["id"]}.{current["updated"]}.1'
+        self.assertEqual(await self.get(path + version), {"unchanged": True})
+        self.hub.tasks.update(self.tid, {}, task_chat_roles={self.ids[0]: "writer"})
+        self.assertEqual((await self.get(path + version))["current"]["members"][0]["role"], "writer")
+        await self.control("stop")
+        await self.start(topic="Next topic")
+        archived = (await self.get(path + "?archive=" + original["id"]))["archived"]
+        self.assertEqual(archived["members"], original["members"])
+
     async def test_roundtable_routes_are_read_only_scoped_and_do_not_contact_agents(self):
         path = f"/api/tasks/{self.tid}/discussion"
         self.assertEqual(await self.get(path), {"enabled": True, "current": None})
@@ -159,6 +190,8 @@ class DiscussionTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(current["phase"], "summary" if number == len(order) else "turn")
             self.assertEqual(current["next_speaker"], self.ids[order[number]] if number < len(order) else "")
             self.assertIn(self.topic, prompt)
+            if member == 2:
+                self.assertNotIn("@", prompt)
             if number > 1:
                 self.assertIn(f"Opinion {number - 1}", prompt)
             self.assertNotIn("Unfinished thought", prompt)
@@ -205,6 +238,59 @@ class DiscussionTest(unittest.IsolatedAsyncioTestCase):
         await self.poll(2)
         self.assertEqual(len(self.sent), 61)
 
+    async def test_unbounded_discussion_saves_host_summary_without_the_end_marker(self):
+        view = await self.discussions.action(self.tid, dict(action="start", topic=self.topic,
+                                                          host=self.ids[0], members=self.ids[:2]))
+        current = view["current"]
+        self.assertEqual(current["rounds"], 0)
+        guest_tag = f"[AIHub discussion end {current['id']}-1]"
+        self.assertNotIn(guest_tag, await self.sent_turn(1, 1))
+        self.answer(1, f"Guest proposal\n{guest_tag}")
+        host_tag = f"[AIHub discussion end {current['id']}-2]"
+        self.assertIn(host_tag, await self.sent_turn(2, 0))
+        summary = "共识是先试用本地缓存。\n剩余风险是跨设备同步延迟。"
+        self.answer(0, f"{summary}\n\n{host_tag}")
+        await self.poll(5)
+        self.assertEqual(len(self.sent), 2)
+        self.hub.discussions = self.discussions = type(self.discussions)(self.hub, self.data)
+        saved = self.current()
+        self.assertEqual((saved["state"], saved["phase"]), ("finished", "ended"))
+        self.assertEqual(saved["messages"][-1]["text"], summary)
+
+    async def test_quoted_embedded_stale_and_bare_markers_do_not_end_discussion(self):
+        current = await self.start(rounds=0)
+        previous = ""
+        for number, template in enumerate(("Quoted\n> {tag}", "Example\n{tag}\nMore text",
+                                            "Earlier\n{previous}", "{tag}"), 1):
+            step = number * 2
+            await self.sent_turn(step - 1, 1)
+            self.answer(1, "Guest proposal")
+            await self.sent_turn(step, 0)
+            tag = f"[AIHub discussion end {current['id']}-{step}]"
+            self.answer(0, template.format(tag=tag, previous=previous))
+            previous = tag
+            await self.poll(2)
+            self.assertEqual((self.current()["state"], self.current()["round"]), ("active", number + 1))
+
+    async def test_late_input_or_manual_mode_prevents_host_auto_end(self):
+        for auto_end in (True, False):
+            current = await self.start(rounds=0, auto_end=auto_end)
+            tag = f"[AIHub discussion end {current['id']}-2]"
+            start = len(self.sent)
+            await self.sent_turn(start + 1, 1)
+            self.answer(1, "Guest proposal")
+            host = await self.sent_turn(start + 2, 0)
+            if auto_end:
+                self.assertIn(tag, host)
+                await self.control("message", text="Please also discuss offline access")
+            else:
+                self.assertNotIn(tag, host)
+            self.answer(0, f"Summary and recommendation\n{tag}")
+            next_turn = await self.sent_turn(start + 3, 1)
+            if auto_end:
+                self.assertIn("Please also discuss offline access", next_turn)
+            await self.control("stop")
+
     async def test_no_self_conversation_and_finish_from_waiting(self):
         await self.start(members=self.ids[:1], rounds=0)
         await self.sent_turn(1, 0)
@@ -228,6 +314,57 @@ class DiscussionTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.current()["state"], "finished")
         self.assertFalse(self.current()["finishing"])
         self.assertEqual(len(self.sent), 3)
+
+    async def test_host_toggle_never_grants_permission_to_an_earlier_turn(self):
+        current = await self.start(rounds=0, auto_end=False)
+        self.assertFalse(current["auto_end"])
+        with self.assertRaises(Refused):
+            await self.control("auto_end", enabled="false")
+        for n in (1, 2, 3):
+            await self.sent_turn(2*n-1, 1)
+            self.answer(1, "Feedback")
+            prompt = await self.sent_turn(2*n, 0)
+            tag = f"[AIHub discussion end {current['id']}-{2*n}]"
+            self.assertEqual(tag in prompt, n != 1)
+            if n == 2:
+                self.assertFalse((await self.control("auto_end", enabled=False))["auto_end"])
+            if n < 3:
+                self.assertTrue((await self.control("auto_end", enabled=True))["auto_end"])
+            self.hub.discussions = self.discussions = type(self.discussions)(self.hub, self.data)
+            self.answer(0, f"Recommendation\n{tag}")
+        await self.poll(4)
+        self.assertEqual(self.current()["state"], "finished")
+        self.assertEqual(len(self.sent), 6)
+
+    async def test_host_receives_latest_user_constraint_after_long_guest_replies(self):
+        await self.start(rounds=0)
+        await self.sent_turn(1, 1)
+        self.answer(1, "First response")
+        await self.sent_turn(2, 0)
+        note = "Build for offline use"
+        await self.control("message", text=note)
+        self.answer(0, "First recap")
+        await self.sent_turn(3, 1)
+        d = self.discussions.current[self.tid]
+        d["messages"].extend(dict(author=self.ids[1], text="X"*1000, ts=1, round=2) for _ in range(7))
+        d["seen"] = len(d["messages"])
+        self.answer(1, "Updated response")
+        self.assertIn(note, await self.sent_turn(4, 0))
+
+    async def test_legacy_setting_manual_mode_and_explicit_rounds(self):
+        await self.start(rounds=0)
+        d = self.discussions.current[self.tid]
+        d.pop("auto_end")
+        self.discussions._save(d)
+        self.hub.discussions = self.discussions = type(self.discussions)(self.hub, self.data)
+        self.assertFalse(self.current()["auto_end"])
+        await self.control("stop")
+        with self.assertRaises(ValueError):
+            await self.start(rounds=0, auto_end=1)
+        current = await self.start(rounds=2)
+        self.assertFalse(current["auto_end"])
+        with self.assertRaises(Refused):
+            await self.control("auto_end", enabled=True)
 
     async def test_queued_summary_waits_for_paused_guest_and_keeps_user_input(self):
         await self.start(members=self.ids, rounds=0)
@@ -267,7 +404,10 @@ class DiscussionTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.current()["phase"], "turn")
         self.answer(0, "Round recap")
         final = await self.sent_turn(3, 0)
-        self.assertIn("Round recap", final)
+        # The host already has its own recap. A separate summary request must not echo it.
+        self.assertNotIn("Round recap", final)
+        self.assertNotIn("Guest reply", final)
+        self.assertEqual(self.current()["messages"][-1]["text"], "Round recap")
         self.assertIn("最后总结", final)
         self.hub.discussions = self.discussions = type(self.discussions)(self.hub, self.data)
         self.assertEqual(self.current()["phase"], "summary")
@@ -438,6 +578,67 @@ class DiscussionTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([i for i, _ in self.sent], [1])
         self.assertNotIn("Other response", str(self.current()))
 
+    async def pending_gemini(self):
+        conn = self.hub.nodes["mac"]
+        conn.info["delivery_receipts"] = True
+        self.receipt = "abcd" * 8
+        self.checks = []
+
+        async def rpc(method, **kw):
+            if method != "check_delivery":
+                return await self.rpc(method, **kw)
+            reserved = self.hub.task_chats.reserves("mac", self.rows[2]["session"])
+            self.checks.append((kw.get("delivery_id"), kw.get("recover"), reserved))
+            return dict(ok=True, delivery_id=self.receipt, delivery="delivered", enter_count=1, can_recover=False)
+
+        conn.call = rpc
+        self.result = dict(ok=False, delivery="unknown", delivery_id=self.receipt)
+        await self.start(members=self.ids[::2])
+        prompt = await self.sent_turn(1, 2)
+        self.result = {"ok": True}
+        self.assertNotIn(self.receipt, self.discussions.path.read_text())
+        self.assertNotIn(self.receipt, str(self.current()))
+        return prompt
+
+    async def test_gemini_recovers_original_draft_once_then_collects_its_answer(self):
+        prompt = await self.pending_gemini()
+        self.state[2] = "starting"  # Gemini hides the idle hint while displaying a paste.
+        await asyncio.gather(self.poll(2), self.poll(2))
+        self.assertEqual(self.checks, [(self.receipt, True, True)])
+        self.assertFalse(self.hub.task_chats.reserves("mac", self.rows[2]["session"]))
+        self.assertEqual(self.sent, [(2, prompt)])
+        self.logs[2].append(dict(role="user", text=prompt))
+        self.answer(2, "Gemini response")
+        self.assertIn("Gemini response", await self.sent_turn(2, 0))
+        self.assertEqual(len(self.checks), 1)
+
+    async def test_gemini_skips_recovery_after_log_entry_conflict_or_restart(self):
+        for case in ("logged", "busy", "attention", "reserved", "pause", "restart", "reconnect"):
+            with self.subTest(case=case):
+                self.state[2] = "idle"
+                self.sent.clear()
+                prompt = await self.pending_gemini()
+                if case == "logged":
+                    self.logs[2].append(dict(role="user", text=prompt))
+                elif case in ("busy", "attention"):
+                    self.state[2] = case
+                elif case == "pause":
+                    await self.control("pause")
+                elif case == "restart":
+                    self.hub.discussions = self.discussions = type(self.discussions)(self.hub, self.data)
+                elif case == "reconnect":
+                    self.hub.nodes["mac"] = SimpleNamespace(**vars(self.hub.nodes["mac"]))
+                reservation = {("mac", self.rows[2]["session"]): self.tid} if case == "reserved" else {}
+                with patch.dict(self.hub.task_chats._sending, reservation):
+                    await self.poll()
+                if case == "pause":
+                    await self.control("resume")
+                self.state[2] = "idle"
+                await self.poll(2)  # Returning to idle cannot revive a discarded receipt.
+                self.assertFalse(self.checks)
+                self.assertEqual(self.sent, [(2, prompt)])
+                await self.control("stop")
+
     async def test_never_advance_when_member_is_removed_or_task_stops_sharing(self):
         await self.start()
         await self.sent_turn(1, 1)
@@ -473,9 +674,11 @@ class DiscussionTest(unittest.IsolatedAsyncioTestCase):
         schema = next(t["inputSchema"] for t in listing["result"]["tools"] if t["name"] == "start_discussion")
         self.assertNotIn("rounds", schema["required"])
         self.assertEqual(schema["properties"]["rounds"]["default"], 0)
+        self.assertTrue(schema["properties"]["auto_end"]["default"])
         self.state[2] = "busy"
         args = dict(source=self.turn(2), topic=self.topic, invite="codex", rounds=1)
         reply = await self.invoke("start_discussion", args)
+        self.assertFalse(reply["auto_end"])
         self.assertEqual((await self.invoke("start_discussion", args))["id"], reply["id"])
         current = self.current()
         self.assertEqual(reply["id"], current["id"])

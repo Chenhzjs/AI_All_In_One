@@ -14,8 +14,10 @@ from . import tmux, transcripts
 def required_tools(delegation: bool) -> set[str]:
     names = {"update_task", "task_brief", "list_linked_chats", "read_linked_chat", "search_codex_history"}
     names.update(("search_memory", "get_memory", "propose_memory", "write_memory"))
+    names.update(("track_artifact", "list_tracked_artifacts"))
     if delegation:
-        names.update(("start_discussion", "ask_agent", "check_delivery", "start_agent", "handoff", "assign_task", "verify_task"))
+        names.update(("read_member", "start_discussion", "read_discussion", "ask_agent", "check_delivery", "start_agent",
+                      "wake_agent", "handoff", "assign_task", "verify_task"))
     return names
 
 

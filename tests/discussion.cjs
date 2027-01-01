@@ -38,7 +38,7 @@ async function run(browser, phone) {
   const discussionPath = '/api/tasks/T-0001/discussion';
   const invited = {id:'member-3',handle:'@codex'};
   const turn = (author,text,round=1) => ({author,text,round,ts:now});
-  let rejectMessage = false;
+  let rejectMessage = false, rejectToggle = false;
   page.on('pageerror',e => errors.push(e.message));
   await context.route('**/*',async route => {
     const req = route.request(), url = new URL(req.url()), key = decodeURIComponent(url.pathname);
@@ -61,10 +61,13 @@ async function run(browser, phone) {
         const selected = members.filter(m => b.members.includes(m.id)).map(({id,handle})=>({id,handle}));
         if (b.invite) selected.push(invited);
         discussion.current = {id:'d'+String(actions.length).padStart(12,'0'),topic:b.topic,host:b.host,members:selected,
-          rounds:b.rounds,round:1,state:'active',speaker:claude.id,detail:'',messages:[],finishing:false};
+          rounds:b.rounds,auto_end:b.auto_end,round:1,state:'active',speaker:claude.id,detail:'',messages:[],finishing:false};
       } else if (!room || b.id!==room.id) {
         errors.push('Stale or missing discussion ID');
         return route.fulfill({status:409,json:{error:'Discussion changed.'}});
+      } else if (b.action==='auto_end') {
+        if (rejectToggle) return route.fulfill({status:409,json:{error:'Host setting changed.'}});
+        room.auto_end = b.enabled;
       } else if (b.action==='message') {
         if (rejectMessage) return route.fulfill({status:409,json:{error:'Please retry.'}});
         room.messages.push(turn('user',b.text,room.round));
@@ -93,6 +96,7 @@ async function run(browser, phone) {
   const member = m => setup.locator('input[name=member][value="'+m.id+'"]');
   const topic = setup.locator('textarea[name=topic]'), invite = setup.locator('select[name=invite]');
   const host = setup.locator('select[name=host]');
+  const autoEnd = panel.getByRole('switch',{name:'Let host wrap up'});
   const start = setup.locator('button[type=submit]');
   const fits = async selector => {
     assert(await page.locator(selector).evaluate(el => el.scrollWidth<=el.clientWidth+1 &&
@@ -143,6 +147,8 @@ async function run(browser, phone) {
     assert.equal(await member(privateMember).count(),0);
     assert.equal(await host.locator('option[value="'+privateMember.id+'"]').count(),0);
     assert.equal(await setup.locator('[name=rounds]').count(),0);
+    assert(await setup.getByRole('switch',{name:'Let host wrap up'}).isChecked());
+    assert.match(await setup.locator('#td-mode').textContent(),/summarize and end/);
     assert.deepEqual(await invite.locator('option').evaluateAll(opts=>opts.map(o=>o.value)),['','codex']);
     await host.selectOption(claude.id);
     assert(await member(claude).isChecked());
@@ -160,6 +166,7 @@ async function run(browser, phone) {
     assert.equal(body.topic,question);
     assert.equal(body.host,gemini.id);
     assert.equal(body.rounds,0);
+    assert.equal(body.auto_end,true);
     assert.equal(body.invite,'codex');
     assert.deepEqual([...body.members].sort(),[gemini.id,claude.id]);
     await setup.waitFor({state:'hidden'});
@@ -174,17 +181,33 @@ async function run(browser, phone) {
     room.messages.push(turn(claude.id,'Consider <img src=x> layout A.'));
     const native = api['/api/nodes/mac/sessions/'+claude.session];
     const envelope = '[AIHub discussion '+room.id+'-1 · T-0001 · @claude]\n'+question+'\n\nRouting context';
-    native.messages = [{role:'user',text:envelope,ts:now},{role:'assistant',text:'Consider layout A.',ts:now+1}];
+    const marker = '[AIHub discussion end '+room.id+'-1]';
+    native.messages = [{role:'user',text:envelope,ts:now},{role:'assistant',text:'Consider layout A.\n\n'+marker,ts:now+1}];
     native.total = native.messages.length;
     await poll();
     const labeled = page.locator('#tp-chat .tp-exchange');
     await labeled.getByText(/Discussion · Turn 1 · @claude/).waitFor();
     assert(!/AIHub discussion|Routing context/.test(await labeled.textContent()));
+    const timeline = await page.locator('#tp-chat').textContent();
+    assert(timeline.includes('Consider layout A.') && !timeline.includes(marker));
+    const raw = ['Note\n'+marker, marker, '   \n'+marker, 'Note '+marker, 'Note\n'+marker+'\nQuote', 'Note\r\n'+marker+'\r\n'];
+    assert.deepEqual(await page.evaluate(lines=>lines.map((text,i)=>tpMessageBody({role:i?'assistant':'user',text})),raw),
+      [...raw.slice(0,-1),'Note']);
     await open();
     await log.getByText(/Consider/).waitFor();
     assert.equal(await panel.locator('img[src=x]').count(),0);
     const comment = '优先移动端 <sample> 版本';
     await interject.fill(comment);
+    assert(await autoEnd.isChecked());
+    rejectToggle = true;
+    await act(autoEnd,'auto_end');
+    await panel.getByRole('alert').filter({hasText:'Host setting changed'}).waitFor();
+    assert(await autoEnd.isChecked());
+    rejectToggle = false;
+    assert.deepEqual(await act(autoEnd,'auto_end'),{action:'auto_end',id:room.id,enabled:false});
+    await panel.locator('[name=auto_end]:enabled:not(:checked)').waitFor();
+    assert.equal(await interject.inputValue(),comment);
+    await interject.focus();
     room.messages.push(turn(invited.id,'Second opinion: '+ 'long'.repeat(48)));
     room.speaker = gemini.id;
     await poll();
@@ -196,6 +219,7 @@ async function run(browser, phone) {
       const previous = page.viewportSize();
       await page.setViewportSize({width:320,height:640});
       await fits('#tp-discuss-panel');
+      await fits('#tp-discuss-panel .td-auto-end');
       for (const name of ['stop','summarize']) {
         assert(await panel.locator('[data-discuss='+name+']').isVisible());
         await fits('#tp-discuss-panel [data-discuss='+name+']');
@@ -260,13 +284,26 @@ async function run(browser, phone) {
     await strip.waitFor();
     await open();
     await log.getByText(comment,{exact:false}).waitFor();
+    assert(!await autoEnd.isChecked());
+    delete room.auto_end;
+    await poll();
+    assert(!await autoEnd.isChecked());
+    room.rounds = 5;
+    await poll();
+    assert(!await autoEnd.isVisible());
+    room.rounds = 0;
+    await poll();
+    assert.deepEqual(await act(autoEnd,'auto_end'),{action:'auto_end',id:room.id,enabled:true});
     await act(panel.locator('[data-discuss=summarize]'),'summarize',true);
     await panel.locator('[data-discuss=summarize]').waitFor({state:'hidden'});
+    assert(!await autoEnd.isVisible());
     assert(!await submit.isVisible() || await submit.isDisabled());
     assert(await panel.locator('[data-discuss=stop]').isEnabled());
     await close(panel);
     await act(strip.locator('[data-discuss=stop]'),'stop');
     await strip.locator('[data-discuss=stop]').waitFor({state:'hidden'});
+    await strip.waitFor({state:'hidden'});
+    await page.locator('#tp-activity').click();
     await open();
     await log.getByText(comment,{exact:false}).waitFor();
     assert(!await submit.isVisible() || await submit.isDisabled());
@@ -281,7 +318,7 @@ async function run(browser, phone) {
     await setup.getByRole('alert').filter({hasText:/chat changed/i}).waitFor();
     await close(setup);
     assert.equal(actions.filter(a=>a.action==='start').length,1);
-    assert.deepEqual(actions.map(a=>a.action),['start','message','message','pause','resume','summarize','stop']);
+    assert.deepEqual(actions.map(a=>a.action),['start','auto_end','auto_end','message','message','pause','resume','auto_end','summarize','stop']);
     assert.deepEqual(errors,[]);
     console.log(phone?'Mobile':'Desktop','OK: participant scope, invitation, rounds, live discussion, retries, pause, routing, stop and history');
   } catch (e) {

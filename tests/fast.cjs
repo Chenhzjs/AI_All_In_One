@@ -19,6 +19,13 @@ async function run(browser, phone) {
     efforts_by_model:{[model]:['high','ultra'],[other]:['high']}, fast_models:[model], default_fast:true};
   const options = {codex, agy:{agent:'agy', models:['gemini-0-sample-high'], efforts:[]}};
   const node = {name:'mac', os:'macos', hostname:'test', workspace:'/test', tmux:true, gui:[],
+    codex_start_permissions:true, codex_default_permissions:'full',
+    start_permissions:{
+      codex:{default:'full',modes:[{id:'',label:'CLI default'},{id:'full',label:'Full Access',hint:'No sandbox',warn:true},
+        {id:'auto',label:'Approve for me'},{id:'never',label:'Never ask'},{id:'ask',label:'Ask for approval'}]},
+      agy:{default:'full',modes:[{id:'',label:'CLI default'},{id:'plan',label:'Plan'},
+        {id:'full',label:'Auto-approve tools',hint:'Auto-approve Gemini tools',warn:true}]}
+    },
     presets:Object.keys(options), agent_options:options, cli_reload_mcp:true, mcp_tools:{codex:14,agy:14}};
   const task = {id:'T-0001', project:'a', title:'Fixture', status:'in_progress', tags:[], activity:[], checklist:[], acceptance:[]};
   const session = {id:'tmux:%1', node:'mac', agent:'codex', is_agent:true, kind:'tmux', name:'test',
@@ -29,13 +36,14 @@ async function run(browser, phone) {
   const responses = {
     '/api/nodes':[node], '/api/sessions':[session], '/api/hub':{network:false,desktop_apps:false}, '/api/tasks':[task],
     '/api/projects':[{title:'Sample',slug:'a',rel:'projects/a',tasks:1,open:1,by_status:{}}],
+    '/api/task-exchanges':{items:[],total:0},
     '/api/calls':{active:[],recent:[]}, '/api/fs':{items:[]}, '/api/settings/translation':{enabled:false},
     '/api/handoffs':[], '/api/stats':[], '/api/history':[], '/api/shares':{spaces:[],nodes:[]},
     [taskPath + '/chats']:{participants:[member],linked_chats:[]},
     ['/api/nodes/mac/sessions/'+session.id]:{session,state:'idle',messages:[],total:0,first:0,has_more:false},
     '/api/setup':{machines:[{id:'mac1',platform:'macos',name:'Mock'}],spaces:[],connections:[],
       nodes:[{name:'mac',machine_id:'mac1',platform:'macos',online:true,local:true}]},
-    '/api/setup/nodes/mac/agents':{agents, options:structuredClone(options), defaults:{}}
+    '/api/setup/nodes/mac/agents':{agents, options:structuredClone(options), defaults:{codex:{permissions:'full'},agy:{permissions:'full'}}}
   };
   const errors = [], patches = [];
   const probes = [], catalog = {};
@@ -98,6 +106,10 @@ async function run(browser, phone) {
     assert.equal(await page.locator('.toast.bad').count(),0);
     await page.click('[data-start="mac|codex"]');
     await check('#new-opts',true,true);
+    assert.equal(await page.inputValue('#new-permissions'),'default');
+    assert.match(await page.textContent('#new-permissions-hint'), /No sandbox/);
+    await page.selectOption('#new-permissions','ask');
+    assert.doesNotMatch(await page.textContent('#new-permissions-hint'), /No sandbox/);
     await page.press('#new-opts [role=switch]','Space');
     await page.fill('#new-prompt','Unsaved text');
     // A refreshed catalog disables an invalid override without losing the user's choice or draft.
@@ -113,6 +125,7 @@ async function run(browser, phone) {
     await page.selectOption('#new-effort','ultra');
     const launch = await submit('#dlg-new button[value=ok]','/api/launch');
     assert.equal(launch.fast,false);
+    assert.equal(launch.permissions,'ask');
     assert.equal(launch.prompt,'Unsaved text');
     assert.equal(launch.effort,'ultra');
     await page.waitForSelector('#s-state.idle');
@@ -178,20 +191,36 @@ async function run(browser, phone) {
     await page.click('#tp-add');
     await page.selectOption('#am-preset','agy');
     assert.equal(await page.locator('#am-opts .fast-mode').count(),0);
-    assert(!Object.hasOwn(await submit('#am-go',taskPath+'/members'),'fast'));
+    assert.match(await page.textContent('#am-permissions-hint'),/Gemini/);
+    await page.selectOption('#am-permissions','plan');
+    const geminiLaunch = await submit('#am-go',taskPath+'/members');
+    assert(!Object.hasOwn(geminiLaunch,'fast'));
+    assert.equal(geminiLaunch.permissions,'plan');
     await page.click('#tp-add');
     codex.default_fast = false;
     await page.evaluate(()=>refresh());
     await check('#am-opts',false,true);
     await page.click('#am-opts [role=switch]');
-    assert.equal((await submit('#am-go',taskPath+'/members')).fast,true);
+    assert.equal(await page.inputValue('#am-permissions'),'default');
+    await page.selectOption('#am-permissions','');
+    const manual = await submit('#am-go',taskPath+'/members');
+    assert.equal(manual.fast,true);
+    assert.equal(manual.permissions,'');
 
     await page.goto(origin + '/?setup#setup', {waitUntil:'domcontentloaded'});
     await page.click('[data-node-configure="mac"]');
+    assert.equal(await page.inputValue('#ac-permissions'),'full');
+    assert.equal(await page.inputValue('#ac-permissions-agy'),'full');
+    assert.match(await page.textContent('#ac-permissions-agy-hint'),/Gemini/);
+    assert.match(await page.textContent('#ac-permissions-hint'),/resumed and automated/);
+    await page.selectOption('#ac-permissions','auto');
     await check('.ac-defaults',true,true); // Setup follows the CLI even when the node overrides it.
     await page.click('.ac-defaults [role=switch]');
     await check('.ac-defaults',false,false);
-    assert.equal((await submit('[data-ac-save="codex"]',defaultsPath)).fast,false);
+    const saved = await submit('[data-ac-save="codex"]',defaultsPath);
+    assert.equal(saved.fast,false);
+    assert.equal(saved.permissions,'auto');
+    await page.waitForFunction(()=>document.querySelector('#ac-permissions')?.value==='auto');
     codex.cli_default_fast = true;
     await page.evaluate(()=>refresh());
     await page.click('.ac-defaults .fast-reset');
@@ -215,6 +244,7 @@ async function run(browser, phone) {
     await page.goto(origin+'/?refresh#agents',{waitUntil:'domcontentloaded'});
     let waiting = delayProbe();
     await page.click(start('codex')); await waiting;
+    await page.selectOption('#new-permissions','never');
     await page.fill('#new-prompt','Draft while loading');
     await page.selectOption('#new-model',model);
     await page.selectOption('#new-effort','ultra');
@@ -225,11 +255,14 @@ async function run(browser, phone) {
     assert.equal(await page.inputValue('#new-prompt'),'Draft while loading');
     assert.equal(await page.inputValue('#new-model'),model);
     assert.equal(await page.inputValue('#new-effort'),'ultra');
+    assert.equal(await page.inputValue('#new-permissions'),'never');
     assert(await page.isChecked('#new-opts [role=switch]'));
     assert.deepEqual(probes,['codex']);
     waiting = delayProbe();
     await page.click('#new-preset [data-v=claude]'); await waiting;
     await page.click('#new-preset [data-v=agy]');
+    assert.equal(await page.inputValue('#new-permissions'),'default');
+    assert.match(await page.textContent('#new-permissions-hint'),/Gemini/);
     await opened('#new-model option[value="gemini-0-sample-low"]');
     const late = page.waitForResponse(r=>r.url().endsWith('/agent-options/claude/refresh'));
     release(); await late;

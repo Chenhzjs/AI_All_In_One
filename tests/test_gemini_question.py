@@ -11,6 +11,9 @@ from aihub.node import Node
 SID = "tmux:%4"
 CHAT = "agy:11111111-1111-4111-8111-111111111111"
 FOOTER = "Space Toggle · Enter Submit · Esc Skip"
+PICKER = ("─────\n> [AIHub reply] draft\n─────\n"
+          "> Type to search workspace files...  File    Keep typing to filter files or directories\n"
+          "↑/↓ Navigate · enter Select · esc Cancel\nGemini 0")
 
 
 def frame(checked=(), cursor=1, prompt="选择要预览的页面？"):
@@ -22,6 +25,15 @@ def frame(checked=(), cursor=1, prompt="选择要预览的页面？"):
 
 
 class QuestionParser(unittest.TestCase):
+    def test_active_file_search_is_neither_consent_nor_an_idle_composer(self):
+        self.assertTrue(tmux.agy_file_picker(PICKER))
+        self.assertTrue(tmux.agy_file_picker(PICKER.replace("esc Cancel\n", "tab Complete · esc Close   ")))
+        self.assertEqual(tmux._agy_state(PICKER, native_busy=True), "attention")
+        self.assertIsNone(tmux.agy_question(PICKER))
+        for tail in (frame(), "─────\n> \n─────\n? for shortcuts", "Allow once?\nenter Confirm"):
+            self.assertFalse(tmux.agy_file_picker(PICKER + "\n" + tail))
+        self.assertEqual(tmux._agy_state(PICKER + "\nAllow once?\nenter Confirm"), "attention")
+
     def test_checkbox_menu_takes_priority_over_busy(self):
         for screen in (frame(), frame().rsplit("\n", 1)[0] + "\n" + FOOTER):
             self.assertEqual(tmux._agy_state(screen, native_busy=True), "attention")
@@ -67,6 +79,16 @@ class QuestionSubmit(unittest.IsolatedAsyncioTestCase):
     async def choose(self, selection, keys=()):
         page = await tmux.read("%4", limit=1)
         return await self.node.rpc_keys(SID, list(keys), page["screen_hash"], CHAT, selection=selection)
+
+    async def test_file_menu_flag_is_live_only_and_cannot_submit_choices(self):
+        self.screen = PICKER
+        page = await tmux.read("%4", screen=False)
+        self.assertTrue(page["file_picker"])
+        self.assertNotIn("question", page)
+        self.assertNotIn("file_picker", await tmux.read("%4", before=1))
+        with self.assertRaises(ValueError):
+            await self.choose([1])
+        self.assertEqual(self.sent, [])
 
     async def test_only_toggle_differences_then_submit_once(self):
         page = await tmux.read("%4", screen=False)

@@ -30,6 +30,7 @@ async function run(browser, phone) {
   let stamp = 100;
   const reply = (text,role='assistant') => ({role,text,ts:++stamp});
   const rows = [Array.from({length:90},(_,i)=>reply('Answer '+i)),[]];
+  rows[0][50].text = 'A long reply wraps differently in the narrow layout. '.repeat(30);
   let draft = '', revision = 1;
   const busy = value => { sessions[0].state = members[0].state = value ? 'busy' : 'idle'; };
   const errors = [];
@@ -66,6 +67,11 @@ async function run(browser, phone) {
     const row = [...el.querySelectorAll('.turn')].find(r => r.getBoundingClientRect().bottom > edge);
     return [row.textContent, Math.round(row.getBoundingClientRect().top - edge)];
   });
+  const resize = async size => {
+    await page.setViewportSize(size);
+    await page.evaluate(()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done))));
+  };
+  const widths = [{width:390,height:844}, {width:1360,height:840}];
   const count = async n => {
     if (!n) return assert.equal(await bubble.count(),0);
     await bubble.waitFor();
@@ -83,6 +89,11 @@ async function run(browser, phone) {
     await refresh();
     assert(await bottom(task));
     await count(0);
+    if (!phone) for (const size of widths) {
+      await resize(size);
+      assert(await bottom(task),'The last reply should remain visible after resizing');
+      await count(0);
+    }
     const position = await up(task,42);
     const anchor = await visibleRow(task);
     busy(true);
@@ -99,8 +110,17 @@ async function run(browser, phone) {
     await refresh();
     await refresh();
     await count(2);
-    assert.equal(await task.locator('[data-participant="codex"] .msg-agent-name small').innerText(), '界面审核');
+    const speaker = task.locator('[data-participant="codex"] .msg-agent-name');
+    assert.equal(await speaker.innerText(),'@codex · 界面审核');
+    assert.equal(await speaker.locator('.agent-role').textContent(),' · 界面审核');
     assert.deepEqual(await visibleRow(task),anchor);
+    if (!phone) for (const size of widths) {
+      await resize(size);
+      const [text,offset] = await visibleRow(task);
+      assert.equal(text,anchor[0]);
+      assert(Math.abs(offset-anchor[1])<=1,'Keep the visible message and its offset');
+      await count(2);
+    }
     if (process.env.UNREAD_SHOTS) await page.screenshot({path:path.join(process.env.UNREAD_SHOTS,phone?'phone.png':'desktop.png')});
     await bubble.click();
     await count(0);
@@ -112,7 +132,7 @@ async function run(browser, phone) {
     await page.evaluate(()=>{ location.hash='t/T-0002'; });
     await page.waitForFunction(()=>TP.id==='T-0002');
     await count(0);
-    await page.evaluate(id => { location.hash = sessHash('mac',id); },sessions[0].id);
+    await page.evaluate(id => { location.hash = sessHash('mac',id) + '?tab=chat'; },sessions[0].id);
     await chat.getByText('Complete answer',{exact:true}).waitFor();
     assert(await bottom(chat));
     const pos = await up(chat,55);

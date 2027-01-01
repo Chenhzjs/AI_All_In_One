@@ -462,7 +462,7 @@ async function run(browser, agent, phone, isolated = false) {
     }
     // The standalone composer must pin the exact conversation when no task scopes the request.
     {
-      await page.goto(origin + '/#s/mac/' + encodeURIComponent(session.id));
+      await page.goto(origin + '/#s/mac/' + encodeURIComponent(session.id) + '?tab=chat');
       const select = page.locator('#s-followup');
       await select.waitFor();
       if (agent === 'claude') {

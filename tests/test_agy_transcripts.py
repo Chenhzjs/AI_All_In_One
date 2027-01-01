@@ -7,7 +7,8 @@ from pathlib import Path
 from unittest import mock
 from uuid import uuid4
 
-from aihub import antigravity, transcripts
+from aihub import antigravity, collaboration, transcripts
+from aihub.calls import Calls
 
 
 def request(text="问题"):
@@ -139,6 +140,36 @@ class AntigravityTranscripts(unittest.TestCase):
         write(path, request(), tool, dict(request("下一轮"), step_index=4))
         tr.refresh()
         self.assertEqual((tr.draft, tr.activity), ("", ""))
+
+    def test_tool_progress_is_visible_but_not_a_relay_answer(self):
+        _, path = self.seed()
+        marker = "[AIHub question example]"
+        prompt = request(marker + "\n检查菜单")
+        progress = dict(reply("正在检查菜单"), tool_calls=[{"name": "read_file"}])
+        write(path, prompt, progress)
+        tr = transcripts.read(path, "agy")
+        page = dict(tr.page(), session={"agent": "agy"}, state="idle")
+        message = page["messages"][-1]
+        self.assertEqual((message["role"], message["text"], message["phase"]),
+                         ("assistant", "正在检查菜单", "commentary"))
+        self.assertEqual(page["gemini_work"][0]["count"], 1)
+        self.assertNotIn("hidden", str(page))
+        result = Calls._reply_after(page, marker)
+        self.assertEqual((result["status"], result["reply"]), ("pending", ""))
+        self.assertEqual(collaboration._exchange_turn(page, marker, "agy"), ("检查菜单", "", False))
+        interrupted = dict(page, messages=page["messages"] + [{"role": "user", "text": "另一个问题"}])
+        self.assertEqual(collaboration._exchange_turn(interrupted, marker, "agy"), ("检查菜单", "", True))
+
+        write(path, prompt, progress, dict(reply("菜单正常"), step_index=3, tool_calls=[]))
+        tr.refresh()
+        page.update(tr.page())
+        result = Calls._reply_after(page, marker)
+        self.assertEqual((result["status"], result["reply"]), ("done", "菜单正常"))
+        self.assertEqual(collaboration._exchange_turn(page, marker, "agy"), ("检查菜单", "菜单正常", False))
+        self.assertEqual(Calls._reply_after(dict(page, state="busy"), marker)["status"], "pending")
+        for agent in ("claude", "codex"):
+            other = dict(page, session={"agent": agent})
+            self.assertEqual(Calls._reply_after(other, marker)["reply"], "正在检查菜单\n\n菜单正常")
 
     def test_display_groups_bind_to_the_user_and_never_advance_message_cursors(self):
         _, path = self.seed()

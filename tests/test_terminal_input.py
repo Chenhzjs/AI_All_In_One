@@ -84,7 +84,7 @@ class TerminalInput(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(c.args[0] == "display-message" for c in self.run.await_args_list))
 
     async def test_text_is_literal_and_never_submitted_implicitly(self):
-        for value in (" ", "中文拼音", "Enter", "C-c", "-X", ";", "x" * 4096):
+        for value in (" ", "中文拼音", "中文，测试！\u3000继续", "Enter", "C-c", "-X", ";", "x" * 4096):
             self.run.reset_mock()
             await self.node.rpc_keys("tmux:%4", [], text=value)
             self.assertEqual(self.run.await_count, 2)

@@ -19,7 +19,7 @@ _SKIP = set("""tasks node_modules vendor target build dist coverage __pycache__ 
                logs backups config settings credentials private secrets""".split())
 _CONTROL = {"agents", "claude", "gemini", "tasks", "task", "changelog", "license", "contributing",
             "package", "package-lock", "tsconfig", "manifest", "mcp"}
-_TYPES = set("""md markdown txt pdf rtf doc docx ppt pptx xls xlsx csv tsv odt odp ods epub html htm
+_TYPES = set("""md markdown txt pdf rtf doc docx ppt pptx xls xlsx csv tsv odt odp ods epub html htm excalidraw
                 zip 7z tar tgz rar png jpg jpeg gif webp avif heic tif tiff mp4 mov webm wav mp3 m4a""".split())
 _PRIVATE = re.compile(r"(?:^|[-_. ])(?:api[-_ ]?keys?|keys?|secrets?|tokens?|auth|passwords?|passwd|credentials?|"
                       r"private|cookies?|sessions?|config|settings|env|tmp|temp|backup|bak|id_rsa|ssh)(?:[-_. ]|$)")

@@ -169,6 +169,21 @@ class ParallelReplies(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second["status"], "delivered")
         self.assertEqual(len(self.submissions), 2)
 
+    async def test_restart_verifies_merged_gemini_reply_without_another_send(self):
+        self.conn.info["mcp_tools"] = {"agy": 1}
+        await self.invoke(args=dict(self.question, session=self.turn(2) + ":@claude"))
+        self.logs[0].append(dict(role="assistant", text="Reviewed.\n" * 20))
+        self.state[2] = "busy"
+        await self.polls()
+        reply, = self.submissions
+        self.assertIn("msg:", reply)
+        item, = self.reboot()
+        self.assertEqual(item["status"], "confirming")
+        self.logs[2].append(dict(role="user", text=reply + "\n请核对一项补充要求。"))
+        await self.polls(3)
+        self.assertEqual(item["status"], "delivered")
+        self.assertEqual(self.submissions, [reply])
+
     async def test_confirm_timeout_is_an_issue_never_a_retry(self):
         first, second = await self.pair()
         await self.polls()

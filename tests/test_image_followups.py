@@ -1,5 +1,6 @@
 """Completed synthetic uploads and simulated native terminals. No real CLI or network calls."""
 import asyncio
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -179,6 +180,10 @@ class ImageFollowups(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.ready.await_count, 2)
             prompt = self.paste.await_args.args[1]
             self.assertIn("image", prompt)
+            if mode == "steer":
+                self.assertEqual(result["steer_digest"], hashlib.sha256(prompt.encode()).hexdigest())
+            else:
+                self.assertNotIn("steer_digest", result)
             self.assertEqual(Path(json.loads(prompt.splitlines()[-1])), path)
             self.assertEqual(self.ready.await_args.args[4], prompt)
             self.keys.assert_awaited_with("send-keys", "-t", "%12", key)

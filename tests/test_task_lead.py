@@ -47,14 +47,17 @@ class TaskLead(unittest.IsolatedAsyncioTestCase):
         sent = self.logs[1][-1]["text"]
         self.assertEqual(strip_task_notes(sent), prompt)
         self.assertIn("主控 @codex", sent)
+        self.assertIn("续派优先原成员", sent)
         self.assertIn("核实汇总", sent)
-        self.assertIn("派活简述目标和限制", sent)
         self.assertNotIn("wait=false", sent)
         self.assertIn("get_task", sent)
         rules = (await fixtures.RelayActions.invoke(self, "get_task", {"id": self.tid}))["agent_rules"]
+        self.assertIn("一两句话说清目标和限制", rules)
         self.assertIn("wait=false", rules)
         self.assertNotIn("search_codex_history", sent)
-        self.assertLessEqual(len(sent) - len(prompt), 155)
+        self.assertIn("ask_agent 派本任务队友", sent)
+        self.assertIn("内置子代理仅兜底", sent)
+        self.assertLessEqual(len(sent) - len(prompt), 185)
         address = self.relay._prompt_address(sent)[0]
         self.assertEqual(sent.count(address), 1)
         self.state[1] = "busy"
@@ -83,6 +86,31 @@ class TaskLead(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("主控", msg)
             self.assertEqual("其余自定" in msg, msg.startswith("[AIHub question "))
 
+    async def test_followups_remind_only_the_selected_lead_without_creating_a_turn_address(self):
+        conn = self.hub.nodes["mac"]
+        conn.info.update(cli_followups=True, claude_followups=True)
+        chats = self.hub.task_chats
+        prompt = "再查一下测试结果"
+        for row in self.rows:
+            await self.select(row["id"])
+            for mode in (["steer"] if row["agent"] == "claude" else ["steer", "queue"]):
+                rpc = AsyncMock(return_value=dict(ok=True, followup=mode, delivery="accepted"))
+                with patch.object(conn, "call", rpc):
+                    result = await chats.followup(self.tid, row["id"], "mac", row["session"],
+                                                  prompt, mode, row["binding"])
+                self.assertTrue(result["ok"])
+                sent = rpc.await_args.kwargs["text"]
+                self.assertIn("ask_agent", sent)
+                self.assertIn("内置子代理仅兜底", sent)
+                self.assertNotIn("Return address", sent)
+                self.assertEqual(strip_task_notes(sent), prompt)
+        for selected, sharing in [(self.b, "on"), (self.a, "off")]:
+            await self.select(selected)
+            self.hub.tasks.update(self.tid, {"context_sharing": sharing})
+            with patch.object(conn, "call", AsyncMock(return_value=dict(ok=True))) as rpc:
+                await chats.followup(self.tid, self.a, "mac", self.rows[0]["session"], prompt, "steer")
+            self.assertEqual(rpc.await_args.kwargs["text"], prompt)
+
     async def test_search_hint_only_on_an_explicit_request_and_lead_role_only_for_lead(self):
         await self.select(self.a)
         task = self.hub.tasks.get(self.tid)
@@ -93,6 +121,8 @@ class TaskLead(unittest.IsolatedAsyncioTestCase):
         links.user_request(self.tid, "请搜索之前关于素材的会话")
         note = chats.context_note(task, other, members)
         self.assertNotIn("主控", note)
+        self.assertNotIn("续派优先原成员", note)
+        self.assertIn("派活简述目标和限制", note)
         self.assertIn("search_codex_history", note)
         self.assertIn("用户原词", note)
         self.assertIn("content=true", note)

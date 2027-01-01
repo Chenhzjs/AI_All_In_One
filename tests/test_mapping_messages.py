@@ -112,7 +112,8 @@ class MappingMessages(unittest.IsolatedAsyncioTestCase):
         await self.chats.send(self.tid, member, "Review SiteA")
         await self.chats.followup(self.tid, member, "mac", self.session, "Stop SiteA", "steer")
         await self.chats.followup("", None, "mac", self.session, "Start SiteA", "steer", self.claude["binding"])
-        await self.hub.mcp_tool("send_to_session", dict(node="mac", session=self.session, text="Notify SiteA"), self.ctx)
+        await self.hub.mcp_tool("send_to_session", dict(node="mac", session=self.session, text="Notify SiteA"),
+                                dict(self.ctx, caller="mac/" + self.codex["session"]))
         self.assertEqual(self.mapped, [verb + " SiteA" for verb in ("Ask", "Review", "Stop", "Start", "Notify")])
         self.assertEqual([item["text"] for item in self.sent], [s.replace("SiteA", "alias") for s in self.mapped])
         for item in (await self.hub.read("mac", self.session),
@@ -181,7 +182,8 @@ class MappingMessages(unittest.IsolatedAsyncioTestCase):
             await self.chats.send(self.tid, self.claude["id"], "SiteA", context="private chat")
         with self.assertRaises(Refused):
             await self.hub.mcp_tool("send_to_session", dict(node="mac", session=self.session,
-                                                           text="def SiteA(): return 1"), self.ctx)
+                                                           text="def SiteA(): return 1"),
+                                    dict(self.ctx, caller="mac/" + self.codex["session"]))
         with self.assertRaises(TaskChatConflict):
             await self.chats.dispatch(self.tid, dict(self.claude, isolation_id="bad"), self.node, "SiteA",
                                       files=[], submit=True)

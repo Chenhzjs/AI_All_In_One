@@ -5,11 +5,82 @@ const TASK_TIMELINE_UNAVAILABLE = new Set(["offline", "unavailable", "changed"])
 
 // A small upward scroll is deliberate. Only tolerate subpixel rounding at the end.
 const chatAtEnd = chat => chat.scrollHeight - chat.scrollTop - chat.clientHeight <= 2;
+const chatRows = "[data-task-message], [data-chat-index]";
+
+function chatReadingPoint(chat, selector, earlier = false) {
+  const top = chat.scrollTop, follow = !earlier && chatAtEnd(chat);
+  if (follow || (!earlier && top === 0)) return {top, follow};
+  const edge = chat.getBoundingClientRect().top;
+  // Rows are in display order. Avoid reading every bounding box on each scroll.
+  const rows = chat.querySelectorAll(selector);
+  let lo = 0, hi = rows.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (rows[mid].getBoundingClientRect().bottom <= edge) lo = mid + 1;
+    else hi = mid;
+  }
+  const anchor = rows[lo];
+  return {top, follow, anchor, offset:anchor && anchor.getBoundingClientRect().top - edge};
+}
+
+function restoreChatPoint(chat, {top, follow, anchor, offset}, replacementKey) {
+  if (follow) { chat.scrollTop = chat.scrollHeight; return; }
+  let match = anchor;
+  if (anchor && !anchor.isConnected) {
+    const key = anchor.dataset.taskMessage;
+    match = key ? $(`[data-task-message="${CSS.escape(replacementKey?.(key) || key)}"]`, chat)
+      : anchor.dataset.chatIndex && $(`[data-chat-index="${anchor.dataset.chatIndex}"]`, chat);
+  }
+  if (!match) { chat.scrollTop = top; return; }
+  const rect = match.getBoundingClientRect();
+  // Widening can shrink a long paragraph below the old offset. Keep the
+  // message on screen instead of jumping into a different reply.
+  const within = offset <= -rect.height ? 0 : offset;
+  chat.scrollTop += rect.top - chat.getBoundingClientRect().top - within;
+}
+
+// ResizeObserver fires *after* layout, so remember the last stable reading
+// position during scrolling and explicitly after each transcript update.
+function watchChatViewport(chat, selector, onEnd) {
+  let width, height, point, applied;
+  function remember() {
+    if (!chat.clientHeight) return;
+    width = chat.clientWidth;
+    height = chat.clientHeight;
+    point = chatReadingPoint(chat,selector);
+    applied = chat.scrollTop;
+  }
+  const resized = () => width !== chat.clientWidth || height !== chat.clientHeight;
+  function resize() {
+    if (!chat.isConnected) { observer.disconnect(); return; }
+    if (!chat.clientHeight || !resized()) return;
+    if (!point) return remember();
+    restoreChatPoint(chat,point);
+    // Keep the original anchor across a series of resizes, including a
+    // transient clamped position during rotation or a sidebar animation.
+    width = chat.clientWidth;
+    height = chat.clientHeight;
+    applied = chat.scrollTop;
+  }
+  const observer = new ResizeObserver(resize);
+  observer.observe(chat);
+  chat.addEventListener("scroll", () => {
+    // The browser may clamp scrollTop before delivering a resize. A clamp
+    // isn't an instruction to mark the unread messages as read.
+    if (resized() || !chat.clientHeight || chat.scrollTop === applied) return;
+    remember();
+    if (point.follow) onEnd();
+  }, {passive:true});
+  remember();
+  return {resize, remember, reset() { point = null; }};
+}
+
 const chatReaders = new WeakMap();
 function resetChatReader(chat) {
   const reader = chatReaders.get(chat);
   if (!reader) return;
   reader.positions.clear();
+  reader.viewport.reset();
   reader.button.hidden = true;
 }
 
@@ -26,12 +97,10 @@ function chatReader(chat) {
     button.hidden = true;
     for (const cursor of positions.values()) cursor.unread = 0;
   };
-  button.onclick = () => { chat.scrollTop = chat.scrollHeight; clear(); };
-  chat.addEventListener("scroll", () => {
-    if (!button.hidden && chat.clientHeight && chatAtEnd(chat)) clear();
-  }, {passive:true});
+  const viewport = watchChatViewport(chat,chatRows,clear);
+  button.onclick = () => { chat.scrollTop = chat.scrollHeight; viewport.remember(); clear(); };
   chat.after(button);
-  const reader = {positions, button, clear};
+  const reader = {positions, button, clear, viewport};
   chatReaders.set(chat, reader);
   return reader;
 }
@@ -39,12 +108,9 @@ function chatReader(chat) {
 // Snapshot the reading position before replacing rows or updating a live draft.
 // Absolute per-source offsets survive pagination, interleaving and tail polls.
 function preserveChat(chat, pages, earlier = false) {
-  const {positions, button, clear} = chatReader(chat);
-  const follow = !earlier && chatAtEnd(chat);
-  const top = chat.scrollTop, edge = chat.getBoundingClientRect().top;
-  const anchor = !follow && $$("[data-task-message], [data-chat-index]", chat)
-    .find(el => el.getBoundingClientRect().bottom > edge);
-  const offset = anchor && anchor.getBoundingClientRect().top - edge;
+  const {positions, button, clear, viewport} = chatReader(chat);
+  viewport.resize();
+  const point = chatReadingPoint(chat, chatRows, earlier);
   if (pages) {
     const current = new Set();
     for (const [id, page] of pages) {
@@ -57,7 +123,7 @@ function preserveChat(chat, pages, earlier = false) {
       const cursor = positions.get(key) || {total, unread:0};
       // Loading history lowers first without advancing total. A separate
       // participant can still receive a new reply during that request.
-      if (!follow && total > cursor.total) {
+      if (!point.follow && total > cursor.total) {
         for (let i = Math.max(0, cursor.total - first); i < page.messages.length; ++i) {
           const msg = page.messages[i];
           if (msg.role === "assistant" && msg.phase !== "commentary" && msg.text?.trim()) cursor.unread++;
@@ -70,15 +136,8 @@ function preserveChat(chat, pages, earlier = false) {
   }
   return (replacementKey = null) => {
     if (!chat.clientHeight) return;
-    if (follow) chat.scrollTop = chat.scrollHeight;
-    else if (anchor) {
-      const key = anchor.dataset.taskMessage;
-      const match = anchor.isConnected ? anchor : key
-        ? $(`[data-task-message="${CSS.escape(replacementKey?.(key) || key)}"]`, chat)
-        : $(`[data-chat-index="${anchor.dataset.chatIndex}"]`, chat);
-      if (match) chat.scrollTop += match.getBoundingClientRect().top - chat.getBoundingClientRect().top - offset;
-      else chat.scrollTop = top;
-    } else chat.scrollTop = top;
+    restoreChatPoint(chat,point,replacementKey);
+    viewport.remember();
     if (chatAtEnd(chat)) return clear();
     const count = [...positions.values()].reduce((sum, p) => sum + p.unread, 0);
     button.hidden = !count;
@@ -213,9 +272,9 @@ class TaskTimeline {
         ...message, taskKey: `${id}:${index}`, taskIndex: index, taskParticipant: participant,
       }));
     }
-    const sources = [...this.sources.values()].map(({participant, loaded, state, error, hasMore, session, gemini_work,
-                                                    question, screen_hash, first, messages, revision, transcript}) => ({
-      participant, loaded, error, hasMore, session, gemini_work, question, screen_hash, first, messages,
+    const sources = [...this.sources.values()].map(({participant, loaded, state, error, hasMore, session, gemini_work, draft, activity,
+                                                    question, file_picker, screen_hash, first, messages, revision, transcript}) => ({
+      participant, loaded, error, hasMore, session, gemini_work, draft, activity, question, file_picker, screen_hash, first, messages,
       messages_revision:revision, transcript,
       state: TASK_TIMELINE_UNAVAILABLE.has(participant.state) ? participant.state : state || participant.state,
     }));
@@ -276,6 +335,12 @@ class TaskTimeline {
           changed = true;
           return;
         }
+        // Only the tail response carries live text. Loading older pages must
+        // not erase it or insert it into the merged transcript.
+        if (!earlier) {
+          source.draft = page.state === "busy" ? page.draft : "";
+          source.activity = page.state === "busy" ? page.activity : "";
+        }
         source.revision = page.messages_revision;
         source.transcript = page.transcript;
         if (!earlier || page.first + messages.length === first) {
@@ -286,9 +351,10 @@ class TaskTimeline {
       changed = !source.loaded || Boolean(source.error) || source.state !== page.state
         || JSON.stringify(source.session) !== JSON.stringify(page.session);
       if (!earlier) {
-        const hash = page.question && page.screen_hash;
+        const hash = (page.question || page.file_picker) && page.screen_hash;
         changed ||= hash !== source.screen_hash;
         source.question = page.question;
+        source.file_picker = page.file_picker;
         source.screen_hash = hash;
       }
       source.loaded = true;

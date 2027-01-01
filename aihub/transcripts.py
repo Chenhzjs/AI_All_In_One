@@ -144,7 +144,8 @@ def _clip(s: str) -> str:
 
 
 def _tool_summary(name: str, inp) -> str:
-    if name.endswith(("search_memory", "get_memory", "propose_memory", "write_memory")):
+    if name.endswith(("search_memory", "get_memory", "propose_memory", "write_memory",
+                      "track_artifact", "list_tracked_artifacts")):
         return name  # Queries and suggestions do not belong in shared activity summaries.
     if isinstance(inp, dict):
         for k in ("command", "file_path", "path", "pattern", "url", "query", "description"):
@@ -275,7 +276,12 @@ def _agy_text(record: dict) -> dict | None:
     if not text.strip():
         return None
     stamp = record.get("created_at")
-    return {"role": role, "text": _clip(text), "ts": stamp if isinstance(stamp, str) else None}
+    message = {"role": role, "text": _clip(text), "ts": stamp if isinstance(stamp, str) else None}
+    # DONE completes one Gemini step. Text accompanying a tool call is public
+    # progress, even if another user message interrupts before the final reply.
+    if role == "assistant" and record.get("tool_calls"):
+        message["phase"] = "commentary"
+    return message
 
 
 def parse_agy_record(record: dict) -> list[dict]:

@@ -22,17 +22,22 @@ import tomllib
 
 from aiohttp import web
 
-from . import agent_settings, claude_models, codex_mcp, codex_models, followups, tmux, transcripts
+from . import agent_settings, claude_models, codex_mcp, codex_models, followups, idle_sessions, tmux, transcripts
 from .hub import COOKIE, Hub
+from .launch_permissions import MODES, StartPermissions
 from .memory_context import ChatMemory
 from .discussions import Discussions
 from .launch_prompts import LaunchPrompts
 from .artifact_review import ArtifactReview
+from .artifact_api import ArtifactAPI
+from .tracked_artifacts import TrackedArtifacts
 from .isolation import Isolation, isolated_command
 from .collaboration import Collaboration
 from .linked_chats import LinkedChats
 from .original_files import OriginalFiles
 from .node import Node
+from .usage import TokenUsage
+from . import side_question
 
 ROOT = Path.home() / "Library" / "Application Support" / "AIHub"
 ADDRESS = "127.0.0.1"
@@ -90,17 +95,22 @@ class MacHub(Hub):
     def __init__(self, cfg, data):
         super().__init__(cfg)
         self.data = data
+        self.start_permissions = {agent: StartPermissions(data, agent) for agent in MODES}
         self.linked_chats = LinkedChats(self, data)
+        self.token_usage = TokenUsage(self)
         self.original_files = OriginalFiles(self)
         self.launch_prompts = LaunchPrompts(self, data)
         self.memories = ChatMemory(data, self.changed)
         self.artifact_review = ArtifactReview(data, self.changed)
+        self.tracked_artifacts = TrackedArtifacts(self.root, data)
+        self.artifact_api = ArtifactAPI(self)
         self.isolation = Isolation(self, data, f"http://{ADDRESS}:{PORT}")
         if cfg.get("task_collaboration"):
             self.collaboration = Collaboration(self, data)
             self.discussions = Discussions(self, data)
         # Verify the same chat evidence without enabling relays or opening an inactive queue.
         self.memory_access = self.collaboration or Collaboration(self, data, verify_only=True)
+        self.idle_sessions = idle_sessions.IdleSessions(self, data)
 
     async def _close_review(self, app):
         await self.artifact_review.close()
@@ -130,8 +140,12 @@ class MacHub(Hub):
     def app(self):
         app = super().app()
         self.linked_chats.register(app)
+        app.router.add_get("/api/usage", self.token_usage.read)
         self.original_files.register(app)
         self.launch_prompts.register(app)
+        self.artifact_api.register(app)
+        side_question.register(self, app)
+        app.cleanup_ctx.append(self.idle_sessions.run)
         app.on_cleanup.append(self._close_review)
         self.isolation.register(app)
         app.middlewares.insert(0, self.local_only)
@@ -202,7 +216,14 @@ def local_mcp(token: str, settings: dict) -> dict:
     allow = ["read", "tasks"]
     if settings.get("agent_delegation") is True:
         allow.extend(("send", "start", "handoff"))
-    return {"tokens": [{"name": "local-cli", "token": token, "allow": allow, "nodes": ["mac"]}]}
+    # This launcher builds the Hub config from node.toml. Only import the
+    # capacity setting, never additional permissions or credentials.
+    limits = settings.get("mcp", {})
+    limit = limits.get("max_concurrent", 8) if isinstance(limits, dict) else None
+    if type(limit) is not int or limit < 0:
+        raise ValueError("Expected a non-negative integer for mcp.max_concurrent in node.toml.")
+    return {"max_concurrent": limit,
+            "tokens": [{"name": "local-cli", "token": token, "allow": allow, "nodes": ["mac"]}]}
 
 
 def check_mcp(agent: str, token: str, claude_config: Path | None = None, *, delegation=False) -> int:
@@ -248,6 +269,7 @@ def check_mcp(agent: str, token: str, claude_config: Path | None = None, *, dele
 
 
 class MacNode(Node):
+    session_sleep_enabled = True
     codex_refresh_in_place = True
     codex_command_requests = True
     file_followups = True
@@ -347,6 +369,8 @@ class MacNode(Node):
         # Adding the optional Claude preset must not silently switch the default task member.
         default = next((p for p in ("agy", "codex") if p in self.presets), "")
         return {**super().hello(), "default_preset": default, "model_refresh": True, "image_followups": True,
+                "codex_start_permissions": bool(self.start_permissions),
+                "permission_presets": sorted(set(self.start_permissions or {}) & self.presets.keys()),
                 "original_files": hasattr(self, "original_files"),
                 "file_followups": self.file_followups, "delivery_receipts": True, "shares": False, "history_archive": False, "codex_history": True,
                 "claude_isolation": bool(self.cfg.get("claude_binary") and self.cfg.get("claude_mcp_file")
@@ -446,6 +470,18 @@ class MacNode(Node):
         result = await super().rpc_send(session, prompt, [], submit)
         return {**result, "files": paths}
 
+    async def rpc_side_question(self, session, binding, scope=None, **action):
+        if not re.fullmatch(r"tmux:%[0-9]+", session):
+            raise ValueError("Select a local terminal.")
+        if "receipt" in action:
+            return await followups.side_receipt(self, session, binding, scope, action["receipt"])
+        if not action:
+            return await side_question.read(self, session, binding, scope=scope)
+        async with self._conversation_open:
+            if "transfer" in action:
+                return await side_question.leave_for_main(self, session, binding, scope, action["transfer"])
+            return await side_question.write(self, session, binding, **action)
+
     async def rpc_codex_permissions(self, session, conversation):
         """Open the native picker. No profile, selection or approval is supplied by the hub."""
         async with self._conversation_open:
@@ -501,6 +537,8 @@ class MacNode(Node):
 
     async def rpc_launch(self, preset, cwd="", model="", isolation_id="", **kw):
         if isolation_id:
+            if "permissions" in kw:
+                raise ValueError("Permission overrides are unavailable for isolated agents.")
             config = self.cfg.get("claude_mcp_file")
             flag = self.cfg.get("claude_isolation_flag")
             if (preset != "claude" or not self.cfg.get("claude_binary") or not config or not flag
@@ -512,7 +550,7 @@ class MacNode(Node):
                 raise ValueError("Invalid isolated client folder.")
             model, effort = codex_models.resolve(self._options.get("claude", {}), model, kw.get("effort", ""))
             command = isolated_command(Path(config).with_name("claude"), folder / "mcp.json", flag)
-            return await tmux.launch(self._with_options(command, model, effort, kw.get("fast")),
+            return await tmux.launch(self._with_options(command, model, effort, kw.get("fast"), isolated=True),
                                      cwd, kw.get("prompt", ""), kw.get("name", ""), node=self.name)
         if self._private_cwd(cwd):
             raise ValueError("Private directories require an isolated client.")
@@ -562,7 +600,8 @@ async def serve(data: Path):
     try:
         await web.TCPSite(runner, ADDRESS, PORT).start()
         await web.TCPSite(runner, "::1", PORT).start()
-        presets = {key: shlex.quote(shutil.which(key)) for key in ("codex", "agy")}
+        presets = {"codex": shlex.quote(shutil.which("codex")),
+                   "agy": await asyncio.to_thread(agent_settings.agy_interactive_preset, shutil.which("agy"), data)}
         client = configure_claude(data, settings, mcp_token)
         if client:
             config_file = client["claude_mcp_file"]
@@ -571,6 +610,7 @@ async def serve(data: Path):
                 "name": "mac", "hub": "http://" + address, "presets": presets, "mcp_token": mcp_token,
                 "auto_presets": False, "auto_update": False, "inbox": str(data / "inbox")})
         node.original_files = hub.original_files
+        node.start_permissions = hub.start_permissions
         task = asyncio.create_task(node.run())
         stopped = asyncio.create_task(stop.wait())
         try:

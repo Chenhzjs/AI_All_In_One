@@ -63,6 +63,15 @@ class CompactMCP(unittest.IsolatedAsyncioTestCase):
         self.assertIn("ask_agent", tools["handoff"]["description"])
         self.assertNotIn("description", tools["ask_agent"]["inputSchema"]["properties"]["node"])
 
+    async def test_lead_prefers_continuity_without_blocking_independent_work(self):
+        for rules in (await self.instructions(), (await self.get_task())["agent_rules"]):
+            for part in ("同一子任务", "优先交回原成员的原会话", "分工不明时先查 task_brief",
+                         "独立子任务可并行", "原成员不可用", "能力不匹配", "独立评审", "用户指定",
+                         "lead=true", "先查 task_brief，再用 ask_agent", "可用内置子代理兜底", "纯问答",
+                         "已有分工勿重复派单", "已确认未送达", "不并行兜底", "权限拒绝", "不自动再派活"):
+                self.assertIn(part, rules)
+            self.assertNotIn("禁止内置子代理", rules)
+
     async def test_task_content_cannot_change_or_supply_recovery_instructions(self):
         initial = await self.instructions()
         rules = (await self.get_task())["agent_rules"]

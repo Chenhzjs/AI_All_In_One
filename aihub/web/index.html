@@ -11,8 +11,13 @@
 <link rel="apple-touch-icon" href="/icon.svg">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<link rel="stylesheet" href="/style.css?v=discuss-1">
-<link rel="stylesheet" href="/roundtable.css?v=table-1">
+<link rel="stylesheet" href="/style.css?v=f8b5294cfcd7">
+<link rel="stylesheet" href="/roundtable.css?v=2b0adda7699c">
+<link rel="stylesheet" href="/usage.css?v=usage-1">
+<link rel="stylesheet" href="/tracked-artifacts.css?v=fa7a69e74bbf">
+<link rel="stylesheet" href="/diagram-preview.css?v=products-1">
+<link rel="stylesheet" href="/conversation-flow.css?v=63267b2fcb29">
+<link rel="stylesheet" href="/side-question.css?v=btw-shortcuts-1">
 </head>
 <body>
 
@@ -39,10 +44,11 @@
       <a href="#discuss" data-r="discuss"><i data-i="discuss"></i>Discuss<span class="n" id="n-discuss" title="Discussions running in the background"></span></a>
       <a href="#agents" data-r="agents">  <i data-i="layers"></i>Agents<span class="n" id="n-agents"></span></a>
       <a href="#history" data-r="history"><i data-i="clock"></i>History</a>
+      <a href="#usage" class="hidden" data-r="usage"><i data-i="usage"></i>Usage</a>
       <a href="#memory" data-r="memory">  <i data-i="brain"></i>Memory<span class="n" id="n-memory" title="Pending review across all projects"></span></a>
-      <a href="#handoffs" data-r="handoffs"><i data-i="handoff"></i>Handoffs</a>
+
       <a href="#artifacts" data-r="artifacts"><i data-i="cube"></i>Artifacts</a>
-      <a href="#files" data-r="files">    <i data-i="drive"></i>Workspace</a>
+
       <a href="#network" data-r="network"><i data-i="link"></i>Network</a>
     </div>
     <div class="nav-sec">Projects<a href="#projects" class="nav-sec-a" title="All projects"></a></div>
@@ -73,13 +79,6 @@
       <button id="btn-task" class="btn primary sm"><i data-i="plus"></i><span class="lbl">New task</span></button>
     </header>
 
-    <nav id="dashboard-tabs" class="ptabs hidden" aria-label="Dashboard views">
-      <a href="#">Overview</a>
-      <a href="#files">Workspace</a>
-      <a href="#agents">Agents</a>
-      <a href="#handoffs">Activity</a>
-    </nav>
-
     <div class="content">
       <div id="view" class="view"></div>
 
@@ -106,10 +105,15 @@
               <button type="button" id="s-task-search" class="hidden"><i data-i="search"></i>Search replies</button>
             </div>
           </details>
+          <button id="codex-permissions" type="button" class="btn ghost sm hidden" aria-label="Codex permissions"
+            title="Open the native /permissions menu without changing the current selection"><i data-i="shield"></i><span class="lbl">Permissions</span></button>
           <button id="btn-handoff" class="btn ghost sm" title="Continue this work in another agent"><i data-i="handoff"></i><span class="lbl">Handoff</span></button>
+          <button id="s-btw-toggle" type="button" class="btn ghost sm btw-toggle hidden" title="Ask a side question" aria-controls="s-btw" aria-expanded="false">BTW</button>
+          <button id="s-flow-toggle" type="button" class="icon-btn hidden" title="Conversation flow" aria-label="Conversation flow" aria-controls="s-flow" aria-expanded="false"></button>
           <button id="btn-kill" class="icon-btn danger" title="Close this tmux pane"><i data-i="x"></i></button>
         </header>
         <div id="s-isolation" class="iso-bar hidden"></div>
+        <div class="flow-layout"><div class="flow-main">
         <div class="stage">
           <div id="chat" class="chat"></div>
           <section id="chatgpt-view" class="chatgpt-view hidden" aria-label="ChatGPT desktop conversation"
@@ -133,7 +137,8 @@
             <p id="chatgpt-key-guide" class="chatgpt-key-guide">Read-only preview · <kbd>F6</kbd> Switch pane <kbd>PgUp</kbd> <kbd>PgDn</kbd> Scroll</p>
           </section>
           <div id="screen-wrap" class="screen-wrap hidden">
-            <pre id="screen" class="screen" aria-label="Terminal output" title="Click to type in the terminal"></pre>
+            <pre id="screen" class="screen" aria-label="Terminal output" title="Click to type · Ctrl+Shift+F2 to leave the terminal"></pre>
+            <span id="terminal-focus" hidden>Tab and Shift+Tab go to the terminal. Press Ctrl+Shift+F2 to return to the page controls.</span>
             <textarea id="terminal-input" rows="1" aria-label="Terminal input" aria-describedby="terminal-focus"
               autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea>
           </div>
@@ -186,14 +191,12 @@
             <pre id="desktop-tui-draft" class="hidden" tabindex="0" aria-label="Current draft on the desktop"></pre>
           </div>
           <div id="keys" class="keys hidden" role="group" aria-label="Terminal keys">
-            <button id="codex-permissions" class="hidden" title="Open the native /permissions menu without changing the current selection">Permissions</button>
             <button data-k="Enter">⏎ Enter</button><button data-k="Escape">Esc</button>
             <button data-k="Up" aria-label="Up arrow">↑</button><button data-k="Down" aria-label="Down arrow">↓</button>
             <button data-k="Left" aria-label="Left arrow">←</button><button data-k="Right" aria-label="Right arrow">→</button>
             <button data-k="Tab">Tab</button><button data-k="BTab">⇧Tab</button>
             <button data-k="1">1</button><button data-k="2">2</button><button data-k="3">3</button>
             <button data-k="y">y</button><button data-k="n">n</button><button data-k="C-c">Ctrl-C</button>
-            <span id="terminal-focus" hidden title="Ctrl+Shift+F2 returns to the message box">Click terminal to type</span>
           </div>
           <form id="composer" class="composer">
             <div id="chips" class="chips"></div>
@@ -221,6 +224,8 @@
             </div>
           </form>
         </div>
+        </div><aside id="s-flow" aria-label="Conversation flow" hidden></aside>
+        <aside id="s-btw" class="btw" aria-label="Side question" hidden></aside></div>
       </section>
 
       <!-- right detail panel (tasks, previews) -->
@@ -407,15 +412,20 @@
     <circle cx="32" cy="37" r="5" fill="#fff"/>
   </symbol>
 </svg>
-<script src="/task-timeline.js?v=workspace-2"></script>
+<script src="/task-timeline.js?v=64889bb839e2"></script>
 <script src="/isolation.js?v=example-1"></script>
-<script src="/terminal-input.js?v=workspace-2"></script>
-<script src="/app.js?v=table-1"></script>
-<script src="/task.js?v=table-1"></script>
-<script src="/roundtable.js?v=table-1"></script>
+<script src="/terminal-input.js?v=ime-1"></script>
+<script src="/diagram-preview.js?v=fresh-1"></script>
+<script src="/markdown-diagram.js?v=markdown-media-1"></script>
+<script src="/app.js?v=3a8c045bc58b"></script>
+<script src="/conversation-flow.js?v=0ef6e6a52baa"></script>
+<script src="/side-question.js?v=14a5fb96cc6c"></script>
+<script src="/task.js?v=c001db3c7fb9"></script>
+<script src="/usage.js?v=usage-1"></script>
+<script src="/roundtable.js?v=ed955d67831e"></script>
 <script src="/handoffs.js?v=folders-2"></script>
-<script src="/library.js?v=discuss-1"></script>
-<script src="/connect.js?v=mcp-recovery-1"></script>
+<script src="/library.js?v=5a128eeb6847"></script>
+<script src="/connect.js?v=permissions-2"></script>
 <script src="/spaces.js?v=sync-1"></script>
 <script src="/network.js?v=net-3"></script>
 <script src="/overview.js?v=file-links-1"></script>

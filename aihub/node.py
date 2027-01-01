@@ -6,6 +6,7 @@ SSH) and answers small RPCs: list/read/send/keys/launch/kill.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -14,6 +15,7 @@ import re
 import shlex
 import shutil
 import socket
+import stat
 import sys
 import time
 from pathlib import Path
@@ -21,6 +23,7 @@ from pathlib import Path
 import aiohttp
 
 from . import agent_settings, codex_models, config, followups, provision, relay_send, tmux, transcript_export, transcripts
+from .launch_permissions import StartPermissions
 from .desktop_terminal import DesktopTerminals
 from .gui import DESKTOP_TUI_NAV_ACTIONS, GuiDriver
 from .shares_node import Shares, list_dirs
@@ -59,8 +62,11 @@ def _codex_writer_closed(thread_id: str) -> bool:
 
 
 class Node:
+    _transcript_epoch = os.urandom(16)
     codex_refresh_in_place = False
     codex_command_requests = False
+    start_permissions: dict[str, StartPermissions] | None = None
+    session_sleep_enabled = False
 
     def __init__(self, cfg: dict):
         self.cfg = cfg
@@ -219,6 +225,9 @@ class Node:
             "presets": sorted(self.presets), "tmux": tmux.available(), "gui": self.gui.names(),
             "setup_probe": True, "cli_followups": True, "claude_followups": True, "cli_reload_mcp": True, "member_history": True, "relay_send": True,
             "busy_replies": hasattr(self, "rpc_check_delivery"),
+            "sleep_conversation": self.session_sleep_enabled,
+            "gemini_task_files": hasattr(self, "original_prompt"),
+            "discussion_files": self.name == "mac" and hasattr(self, "_private_cwd") and bool(self.cfg.get("workspace")),
             "codex_refresh_in_place": self.codex_refresh_in_place,
             "codex_command_requests": self.codex_command_requests,
             "spaces": sorted(self.spaces), "agent_options": self.agent_options(),
@@ -252,8 +261,14 @@ class Node:
         self._options = result
         return result
 
-    def _with_options(self, command: str, model: str = "", effort: str = "", fast: bool | None = None) -> str:
+    def _with_options(self, command: str, model: str = "", effort: str = "", fast: bool | None = None,
+                      *, permissions: str | None = None, command_requests: bool = False, isolated=False) -> str:
         agent = self._agent_of(command)
+        policy = None if isolated or command_requests else (self.start_permissions or {}).get(agent)
+        if permissions is not None and not policy:
+            raise ValueError("This launch does not accept a permission mode.")
+        if policy and (flags := policy.selected(permissions).flags):
+            command += " " + shlex.join(flags)
         if (model or effort) and agent not in AGENT_OPTION_FLAGS:
             raise ValueError(f"{agent or 'this agent'} does not support model or effort settings")
         if agent == "agy" and model and (not isinstance(model, str) or not agent_settings.AGY_MODEL.fullmatch(model)):
@@ -325,14 +340,28 @@ class Node:
         sessions = await tmux.list_panes()
         for session in sessions:  # the model / effort the agent is actually using (from its log)
             session.update(agent_settings.current(session.get("transcript"), session.get("agent")))
+            # Opaque polling hint only. Never resolve a conversation or authorize a read by this value.
+            if (session.get("agent") in ("codex", "claude", "agy") and session.get("state") == "idle"
+                    and isinstance(path := session.get("transcript"), str) and path):
+                try:
+                    s = os.stat(path)
+                except (OSError, ValueError):
+                    continue
+                if stat.S_ISREG(s.st_mode):
+                    stamp = (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+                    session["transcript_revision"] = hashlib.blake2s(
+                        repr(stamp).encode(), key=self._transcript_epoch, digest_size=12).hexdigest()
         for session in self.gui.list():
             session["desktop_terminal"] = self.desktop_terminals.available(session["name"])
             sessions.append(session)
         return sessions
 
     async def rpc_read(self, session: str, **kw) -> dict:
-        kw = {k: v for k, v in kw.items() if k in ("since", "before", "limit", "screen", "screen_hash")}
         kind, _, ref = session.partition(":")
+        fields = {"since", "before", "limit", "screen", "screen_hash"}
+        if kind == "tmux":
+            fields.update(("ansi", "ansi_hash"))
+        kw = {k: v for k, v in kw.items() if k in fields}
         if kind == "tmux":
             result = await tmux.read(ref, **kw)
             info = result.get("session") or {}
@@ -511,6 +540,25 @@ class Node:
         """Nodes advertising in-place refresh must implement it. Never fall back to closing a pane."""
         raise ValueError("Cannot refresh this chat in place.")
 
+    async def rpc_sleep_conversation(self, session: str, conversation: str, automatic: bool = False) -> dict:
+        """Only a managed local CLI can sleep. Never fall back to an unverified kill."""
+        from . import session_sleep
+
+        if (not self.session_sleep_enabled or self.name != "mac" or type(automatic) is not bool
+                or not isinstance(session, str) or not re.fullmatch(r"tmux:%[0-9]+", session)):
+            raise ValueError("Select a supported local task terminal.")
+        if self._conversation_open.locked() or session in getattr(self, "_terminal_writes", {}):
+            raise ValueError("Wait for the current terminal operation to finish.")
+        async with self._conversation_open:
+            self._sleeping = session
+            try:
+                await session_sleep.sleep(self, session, conversation, automatic)
+            except (KeyError, OSError, RuntimeError) as exc:
+                raise ValueError("Could not verify the original terminal and its saved chat.") from exc
+            finally:
+                self._sleeping = None
+        return {"ok": True}
+
     async def rpc_restart_conversation(self, session: str, conversation: str, model: str = "",
                                        effort: str = "", fast: bool | None = None, reload_mcp: bool = False,
                                        command_requests: bool = False) -> dict:
@@ -527,10 +575,11 @@ class Node:
                 opts = next((self._options.get(name, {}) for name, cmd in self.presets.items() if cmd == preset), {})
                 model, effort = codex_models.resolve(opts, model, effort)
                 codex_models.resolve_fast(opts, model, fast)
-            command = self._with_options(f"{preset} {RESUME_FLAGS[agent]} {thread_id}", model, effort, fast)
             if type(command_requests) is not bool or (command_requests and (
                     not self.codex_command_requests or agent != "codex" or reload_mcp or model or effort or fast is not None)):
                 raise ValueError("Choose one local Codex chat to enable manual command requests.")
+            command = self._with_options(f"{preset} {RESUME_FLAGS[agent]} {thread_id}", model, effort, fast,
+                                         command_requests=command_requests)
             if command_requests:
                 # Only the resumed CLI may ask. Neither a Docker grant nor a global configuration change.
                 command += " --ask-for-approval on-request -c " + shlex.quote('approvals_reviewer="user"')
@@ -616,16 +665,31 @@ class Node:
         raise RuntimeError("The terminal did not confirm a live conversation pane. Check the pane before retrying.")
 
     async def rpc_followup(self, session: str, conversation: str, text: str, mode: str, anchor: str = "",
-                           files: list[dict] | None = None) -> dict:
+                           files: list[dict] | None = None, side_scope: list[str] | None = None) -> dict:
         async with self._conversation_open:
-            return await followups.deliver(self, session, conversation, text, mode, anchor, files=files)
+            return await followups.deliver(self, session, conversation, text, mode, anchor, files=files,
+                                           side_scope=side_scope)
 
     async def rpc_relay_send(self, session: str, conversation: str, text: str, *,
-                             queue_reply: bool = False, user_digest: str = "") -> dict:
+                             queue_reply: bool = False, user_digest: str = "", files: list[dict] | None = None) -> dict:
+        if files and isinstance(text, str) and text.startswith("[AIHub discussion "):
+            # Shared uploads are local copies. Never share a single chat's original-file grant.
+            async with self._conversation_open:
+                return await relay_send.deliver(self, session, conversation, text, queue_reply=queue_reply,
+                                                user_digest=user_digest, discussion_files=files)
+        if files:
+            if queue_reply or not conversation.startswith("agy:") or not hasattr(self, "original_prompt"):
+                raise followups.NotReady("This conversation cannot receive task attachments.")
+            if any("original_id" in item for item in files):
+                text, paths = await self.original_prompt(session, text, files, working=False)
+            else:
+                paths = await self.fetch_files(files)
+                text = self._with_paths(text, paths) if text.strip() else followups.attachment_message(text, paths)
         # Never resume, reconfigure or restart a terminal halfway through a relay.
         async with self._conversation_open:
-            return await relay_send.deliver(self, session, conversation, text,
-                                            queue_reply=queue_reply, user_digest=user_digest)
+            result = await relay_send.deliver(self, session, conversation, text,
+                                              queue_reply=queue_reply, user_digest=user_digest)
+        return {**result, "files": paths} if files and result.get("ok") else result
 
     async def rpc_send(self, session: str, text: str = "", files: list | None = None, submit: bool = True) -> dict:
         kind, _, ref = session.partition(":")
@@ -637,6 +701,22 @@ class Node:
                     screen = await tmux.capture(ref, 0)
                     if tmux.conversation_terminal_state(kind_name, screen) in ("attention", "busy"):
                         raise followups.NotReady("Check the terminal or select Steer.")
+                # The Agents page has no task binding. Use the live Gemini UUID if
+                # one exists. An empty new terminal still needs its first prompt.
+                if kind_name == "agy" and hasattr(self, "rpc_check_delivery") and not text.lstrip().startswith(("/", "!")):
+                    pane = await tmux.pane_info(ref)
+                    if pane.get("agent") != "agy":
+                        raise followups.NotReady("The terminal changed. Open the chat again.")
+                    if chat := pane.get("conversation"):
+                        body = (self._with_paths(text, paths) if text.strip()
+                                else followups.attachment_message(text, paths))
+                        result = await self.rpc_relay_send(session, chat, body.replace("\r\n", "\n"))
+                        if result.get("delivery") != "delivered":
+                            if result.get("delivery") == "not_attempted":
+                                raise followups.NotReady(result["error"])
+                            return {"ok": False, "delivery": "unknown",
+                                    "error": "Check Gemini's terminal and chat before retrying."}
+                        return {**result, "files": paths}
             await tmux.send(ref, self._with_paths(text, paths), submit)
             return {"ok": True, "files": paths}
         if kind == "gui":
@@ -760,7 +840,7 @@ class Node:
         await tmux.keys(ref, ["Enter"])
 
     async def rpc_launch(self, preset: str, cwd: str = "", prompt: str = "", name: str = "", model: str = "",
-                         effort: str = "", fast: bool | None = None) -> dict:
+                         effort: str = "", fast: bool | None = None, permissions: str | None = None) -> dict:
         if preset not in self.presets:
             self._refuse_hidden(preset)
             raise ValueError(f"unknown preset {preset!r}; configured: {sorted(self.presets)}")
@@ -769,8 +849,12 @@ class Node:
             raise ValueError(f"directory does not exist on {self.name}: {cwd}")
         if self._agent_of(self.presets[preset]) == "claude":
             model, effort = codex_models.resolve(self._options.get(preset, {}), model, effort)
-        return await tmux.launch(self._with_options(self.presets[preset], model, effort, fast), cwd, prompt, name,
-                                 node=self.name)
+        command = self._with_options(self.presets[preset], model, effort, fast, permissions=permissions)
+        # Snapshot before awaiting the CLI. Setup can change while a launch is pending.
+        policy = (self.start_permissions or {}).get(self._agent_of(command))
+        launch = {"launch_permissions": policy.describe(permissions)} if policy else {}
+        pane = await tmux.launch(command, cwd, prompt, name, node=self.name)
+        return {**pane, **launch} if launch else pane
 
     async def rpc_kill(self, session: str) -> dict:
         kind, _, ref = session.partition(":")
@@ -836,9 +920,42 @@ class Node:
             fn = getattr(self, "rpc_" + method, None)
             if fn is None:
                 raise ValueError(f"unknown method {method}")
-            res = {"id": mid, "result": await fn(**params)}
+            # Raw terminal keys and file downloads can run outside the conversation
+            # lock. Keep concurrent writes to independent agents possible.
+            session = params.get("session")
+            side_write = method == "side_question" and any(k in params for k in ("question", "key", "transfer"))
+            if (self.session_sleep_enabled and (side_write or method in ("send", "send_verified", "keys", "relay_send",
+                                                                        "followup", "restart_conversation", "kill"))
+                    and isinstance(session, str) and session.startswith("tmux:")):
+                if session == getattr(self, "_sleeping", None):
+                    raise followups.NotReady("This terminal is going to sleep. Resume the agent before sending.")
+                writes = vars(self).setdefault("_terminal_writes", {})
+                side = vars(self).setdefault("_side_writes", set())
+                if session in side and method in ("relay_send", "send_verified"):
+                    # A relay racing a side question is still safe to queue.
+                    result = dict(ok=False, delivery="not_attempted", error="A side question is being submitted.")
+                    await ws.send_str(json.dumps({"id": mid, "result": result}))
+                    return
+                if session in side or (side_write and session in writes):
+                    raise followups.NotReady("Another input is in progress. Wait for it to finish.")
+                if side_write:
+                    side.add(session)
+                writes[session] = writes.get(session, 0) + 1
+                try:
+                    result = await fn(**params)
+                finally:
+                    if side_write:
+                        side.discard(session)
+                    writes[session] -= 1
+                    if not writes[session]:
+                        del writes[session]
+            else:
+                result = await fn(**params)
+            res = {"id": mid, "result": result}
         except Exception as e:  # report every failure to the caller
-            log.warning("rpc %s failed: %s", method, e)
+            # The periodic sweep normally declines recently active or protected panes.
+            skipped = method == "sleep_conversation" and params.get("automatic") is True and isinstance(e, ValueError)
+            (log.debug if skipped else log.warning)("rpc %s failed: %s", method, e)
             res = {"id": mid, "error": f"{type(e).__name__}: {e}"}
             if isinstance(e, followups.NotReady):
                 res["delivery"] = "not_attempted"
@@ -853,6 +970,7 @@ class Node:
                 try:
                     async with self.session.ws_connect(self.hub + "/ws/node", headers=self._auth(), heartbeat=25,
                                                        max_msg_size=64 * 1024 * 1024) as ws:
+                        self._transcript_epoch = os.urandom(16)  # invalidate idle pages even on a brief reconnect
                         await ws.send_str(json.dumps(await asyncio.to_thread(self.hello)))
                         log.info("connected to %s as %s", self.hub, self.name)
                         backoff = 1

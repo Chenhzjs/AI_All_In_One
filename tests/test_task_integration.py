@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, patch
 from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
 
-from aihub import task_status, tasks, local_mac, node
+from aihub import launch_permissions, task_status, tasks, local_mac, node
 from aihub.hub import Hub
 from aihub.task_chats import _record, TaskChatConflict
 
@@ -77,7 +77,7 @@ class LocalSummary(unittest.TestCase):
 
     def test_probe_checks_client_filters(self):
         names = ["task_brief", "update_task", "list_linked_chats", "read_linked_chat", "search_codex_history",
-                 "search_memory", "get_memory", "propose_memory", "write_memory"]
+                 "search_memory", "get_memory", "propose_memory", "write_memory", "track_artifact", "list_tracked_artifacts"]
         for config in ({"disabled_tools": ["update_task"]}, {"enabled_tools": ["task_brief"]}):
             server = dict(url="http://127.0.0.1:8765/mcp", http_headers={"Authorization": "Bearer test"}, **config)
             with patch.object(local_mac.agent_settings, "mac_mcp_server", return_value=server), \
@@ -394,6 +394,73 @@ class MemberOptions(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.rpc.await_args.kwargs["model"], "gemini-custom-high")
         self.assertNotIn("effort", self.rpc.await_args.kwargs)
 
+    async def test_private_permission_default_and_one_launch_overrides(self):
+        data = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.hub.start_permissions = {"codex": launch_permissions.StartPermissions(data, "codex")}
+        self.conn.info["codex_start_permissions"] = True
+        self.conn.connected_at = 1
+        self.assertEqual(self.hub.start_permissions["codex"].value, "")
+        await self.hub.r_agent_defaults(self.req(permissions="full"))
+        self.assertNotIn("codex", self.hub.setup.agent_defaults("mac"))
+        self.assertEqual(self.hub.start_permissions["codex"].path.stat().st_mode & 0o777, 0o600)
+        self.hub.start_permissions = {"codex": launch_permissions.StartPermissions(data, "codex")}
+        self.assertEqual(json.loads((await self.hub.r_nodes(None)).body)[0]["codex_default_permissions"], "full")
+        saved = await self.hub.r_agent_defaults(self.req(fast=False))
+        self.assertEqual(json.loads(saved.body)["defaults"]["codex"]["permissions"], "full")
+        self.rpc.return_value = self.pane
+        await self.hub.r_launch(self.req(node="mac", preset="codex", permissions=""))
+        self.assertEqual(self.rpc.await_args.kwargs["permissions"], "")
+        with patch.object(self.chats, "participants", return_value=[]):
+            await self.hub.r_task_member_start(self.req(node="mac", preset="codex", permissions="ask"))
+        self.assertEqual(self.rpc.await_args.kwargs["permissions"], "ask")
+        await self.hub.r_launch(self.req(node="mac", preset="codex"))
+        self.assertNotIn("permissions", self.rpc.await_args.kwargs)
+        self.assertEqual(self.hub.start_permissions["codex"].value, "full")
+        await self.hub.r_agent_defaults(self.req(permissions=""))
+        self.assertEqual(launch_permissions.StartPermissions(data, "codex").value, "")
+        self.assertIs(self.hub.setup.agent_defaults("mac")["codex"]["fast"], False)
+
+    async def test_local_provider_defaults_are_independent_and_persistent(self):
+        data = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.hub.start_permissions = {key: launch_permissions.StartPermissions(data, key)
+                                      for key in ("codex", "agy", "claude")}
+        self.conn.info["permission_presets"] = list(self.hub.start_permissions)
+        self.conn.connected_at = 1
+        for agent in ("agy", "claude"):
+            req = self.req(permissions="full")
+            req.match_info["preset"] = agent
+            response = await self.hub.r_agent_defaults(req)
+            self.assertEqual(json.loads(response.body)["defaults"][agent]["permissions"], "full")
+            self.assertEqual(launch_permissions.StartPermissions(data, agent).value, "full")
+            self.assertNotIn(agent, self.hub.setup.agent_defaults("mac"))
+            self.rpc.return_value = dict(self.pane, agent=agent)
+            await self.hub.r_launch(self.req(node="mac", preset=agent, permissions="plan"))
+            self.assertEqual(self.rpc.await_args.kwargs["permissions"], "plan")
+            self.assertEqual(self.hub.start_permissions[agent].value, "full")
+        options = json.loads((await self.hub.r_nodes(None)).body)[0]["start_permissions"]
+        self.assertEqual(options["codex"]["default"], "")
+        for agent in ("agy", "claude"):
+            self.assertEqual(options[agent]["default"], "full")
+            self.assertTrue(next(m for m in options[agent]["modes"] if m["id"] == "full")["warn"])
+        with self.assertRaises(ValueError):
+            await self.hub.r_launch(self.req(node="mac", preset="agy", permissions="ask"))
+
+    async def test_invalid_permissions_never_launch_or_change_default(self):
+        with self.assertRaises(ValueError):
+            await self.hub.r_agent_defaults(self.req(permissions="full"))
+        self.hub.start_permissions = {"codex": launch_permissions.StartPermissions(
+            Path(self.enterContext(tempfile.TemporaryDirectory())), "codex")}
+        self.conn.info["codex_start_permissions"] = True
+        for value in ("unsupported", "auto -c example", False, None, []):
+            with self.assertRaises(ValueError):
+                await self.hub.r_agent_defaults(self.req(permissions=value))
+            with self.assertRaises(ValueError):
+                await self.hub.r_launch(self.req(node="mac", preset="codex", permissions=value))
+        with self.assertRaises(ValueError):
+            await self.hub.r_launch(self.req(node="mac", preset="agy", permissions="full"))
+        self.rpc.assert_not_awaited()
+        self.assertFalse(self.hub.start_permissions["codex"].path.exists())
+
     async def test_default_off_launch_override_and_reset(self):
         await self.hub.r_agent_defaults(self.req(fast=False))
         self.assertIs(self.hub.setup.agent_defaults("mac")["codex"]["fast"], False)
@@ -430,8 +497,49 @@ class MemberOptions(unittest.IsolatedAsyncioTestCase):
                 result = await self.hub.r_sessions(request)
             actual, offline = json.loads(result.body)
             self.assertEqual(actual.get("task_ids", []), [self.tid] if pane is self.pane else [])
+            self.assertEqual(list(actual.get("task_identities", {})), actual.get("task_ids", []))
+            if pane is self.pane:
+                self.assertEqual(actual["task_identities"][self.tid],
+                                 dict(handle="@" + self.row["label"].lower(), label=self.row["label"], lead=False, role=""))
             self.assertNotIn("task_ids", offline)
             self.assertNotIn("binding", actual)
+
+    async def test_session_picker_uses_task_handles_including_offline_name_collisions(self):
+        other = self.hub.tasks.create({"title": "Second"})["id"]
+        self.hub.tasks.update(other, {}, task_chats=[_record(other, self.pane, "Writer")])
+        offline = _record(self.tid, dict(self.pane, node="other"), "Code Review")
+        self.hub.tasks.update(self.tid, {}, task_chats=[dict(self.row, lead=True), offline],
+                              task_chat_labels={self.row["id"]: "Code Review"},
+                              task_chat_roles={self.row["id"]: "复核"})
+        with patch.object(self.hub, "list_sessions", return_value=[dict(self.pane)]) as sessions:
+            actual, = json.loads((await self.hub.r_sessions(self.req())).body)
+            sessions.assert_awaited_once_with(None)
+            self.rpc.assert_not_awaited()
+            with patch.object(self.hub, "resolve_conversation", return_value=self.resolved(session=self.pane["id"])):
+                member, inactive = await self.chats.participants(self.tid)
+        self.assertEqual(inactive["state"], "offline")
+        self.assertEqual((member["handle"], inactive["handle"]), ("@code-review-mac", "@code-review"))
+        self.assertEqual(actual["task_identities"], {
+            self.tid: dict(handle=member["handle"], label="Code Review", lead=True, role="复核"),
+            other: dict(handle="@writer", label="Writer", lead=False, role=""),
+        })
+
+    async def test_implicit_assignee_affects_handles_without_creating_a_stored_link(self):
+        implicit = dict(self.pane, id="tmux:%2", title="Writer",
+                        transcript=self.pane["transcript"].replace("11111111", "33333333"))
+        task = self.hub.tasks.get(self.tid)
+        task.update(assignee_node="mac", assignee_session=implicit["id"],
+                    assignee_conversation=_record(self.tid, implicit)["binding"],
+                    task_chats=[dict(self.row, label="Writer Mac"), _record(self.tid, dict(self.pane, node="other"), "Writer")])
+        self.hub.tasks.save(task)
+        with patch.object(self.hub, "list_sessions", return_value=[dict(self.pane), implicit]):
+            actual, assigned = json.loads((await self.hub.r_sessions(self.req())).body)
+            with patch.object(self.hub, "resolve_conversation", return_value=self.resolved(session=self.pane["id"])):
+                members = await self.chats.participants(self.tid)
+        self.assertEqual([m["handle"] for m in members], ["@writer-mac", "@writer-mac-mac", "@writer"])
+        self.assertEqual(actual["task_identities"][self.tid]["handle"], members[1]["handle"])
+        self.assertNotIn("task_ids", assigned)
+        self.assertNotIn("task_identities", assigned)
 
     async def test_resume_same_assigned_chat_and_reset_speed(self):
         task = self.hub.tasks.get(self.tid)
